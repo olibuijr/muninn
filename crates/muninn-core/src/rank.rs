@@ -30,36 +30,37 @@ pub fn top_agree(dense: &[String], fts: &[String]) -> bool {
     a == b
 }
 
+/// BM25 terms of a text: every word split at `_` and camelCase humps, lowercased, plus the
+/// joined form of a word with more than one part (`parseHttpRequest` -> `parsehttprequest`,
+/// `snake_case` -> `snakecase`), so an exact identifier query matches the identifier itself
+/// more strongly than chunks that only share its parts, in either naming style.
 pub fn tokenize(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     for word in s
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty())
     {
-        let lower = word.to_lowercase();
-        let mut cur = String::new();
-        let chars: Vec<char> = word.chars().collect();
         let mut parts = Vec::new();
-        for (i, &c) in chars.iter().enumerate() {
-            if i > 0
-                && c.is_uppercase()
-                && (chars[i - 1].is_lowercase()
-                    || chars.get(i + 1).is_some_and(|n| n.is_lowercase()))
-            {
-                parts.push(std::mem::take(&mut cur));
+        for seg in word.split('_').filter(|w| !w.is_empty()) {
+            let mut cur = String::new();
+            let chars: Vec<char> = seg.chars().collect();
+            for (i, &c) in chars.iter().enumerate() {
+                if i > 0
+                    && c.is_uppercase()
+                    && (chars[i - 1].is_lowercase()
+                        || chars.get(i + 1).is_some_and(|n| n.is_lowercase()))
+                {
+                    parts.push(std::mem::take(&mut cur).to_lowercase());
+                }
+                cur.push(c);
             }
-            cur.push(c);
+            parts.push(cur.to_lowercase());
         }
-        parts.push(cur);
+        parts.retain(|p| !p.is_empty());
         if parts.len() > 1 {
-            out.push(lower);
+            out.push(parts.concat());
         }
-        out.extend(
-            parts
-                .into_iter()
-                .filter(|p| !p.is_empty())
-                .map(|p| p.to_lowercase()),
-        );
+        out.extend(parts);
     }
     out
 }
@@ -97,7 +98,15 @@ mod tests {
             tokenize("parseHttpRequest"),
             vec!["parsehttprequest", "parse", "http", "request"]
         );
-        assert_eq!(tokenize("snake_case"), vec!["snake", "case"]);
+        assert_eq!(tokenize("snake_case"), vec!["snakecase", "snake", "case"]);
+        assert_eq!(
+            tokenize("parse_httpRequest x"),
+            vec!["parsehttprequest", "parse", "http", "request", "x"]
+        );
+        assert_eq!(tokenize("__init__ a_"), vec!["init", "a"]);
+        assert_eq!(tokenize("MAX_LEN"), vec!["maxlen", "max", "len"]);
+        // Both naming styles of one identifier share the joined term.
+        assert!(tokenize("snakeCase").contains(&"snakecase".to_string()));
     }
     #[test]
     fn rerank_skipped_when_both_lists_agree_on_top_hit() {

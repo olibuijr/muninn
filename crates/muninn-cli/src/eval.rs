@@ -4,6 +4,8 @@
 //! `query<TAB>repo<TAB>expected[<TAB>tag]`, where `expected` is `path` or `path#symbol`, with
 //! alternatives separated by `|`. A hit matches when its path equals an alternative's path and,
 //! for `path#symbol`, its symbol equals too. `tag` (optional) groups cases in the report.
+//! Unscoped cases (search over every repo) have `*` as repo and repo-qualified alternatives,
+//! `repo::path[#symbol]`: the hit's repo must equal too (`scripts/eval/gen-unscoped.sh`).
 //!
 //! `--expand heuristic|llm|both` rewrites each query client-side with `muninn_core::expand`
 //! (sends `lexical_query` as `q`, so the expanded text reaches BM25, the embedder and the
@@ -18,6 +20,8 @@ const MODES: [&str; 3] = ["lexical", "semantic", "hybrid"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expect {
+    /// Set by a `repo::path` alternative: the hit must come from this repo.
+    pub repo: Option<String>,
     pub path: String,
     pub symbol: Option<String>,
 }
@@ -34,19 +38,28 @@ pub fn parse_expected(s: &str) -> Vec<Expect> {
     s.split('|')
         .map(str::trim)
         .filter(|a| !a.is_empty())
-        .map(|a| match a.split_once('#') {
-            Some((p, sym)) if !sym.is_empty() => Expect {
-                path: p.into(),
-                symbol: Some(sym.into()),
-            },
-            Some((p, _)) => Expect {
-                path: p.into(),
-                symbol: None,
-            },
-            None => Expect {
-                path: a.into(),
-                symbol: None,
-            },
+        .map(|a| {
+            let (repo, a) = match a.split_once("::") {
+                Some((r, rest)) if !r.is_empty() => (Some(r.to_string()), rest),
+                _ => (None, a),
+            };
+            match a.split_once('#') {
+                Some((p, sym)) if !sym.is_empty() => Expect {
+                    repo,
+                    path: p.into(),
+                    symbol: Some(sym.into()),
+                },
+                Some((p, _)) => Expect {
+                    repo,
+                    path: p.into(),
+                    symbol: None,
+                },
+                None => Expect {
+                    repo,
+                    path: a.into(),
+                    symbol: None,
+                },
+            }
         })
         .collect()
 }
@@ -81,8 +94,12 @@ pub fn parse_cases(text: &str, file: &str) -> Result<Vec<Case>, String> {
 pub fn hit_matches(hit: &Value, exp: &[Expect], path_only: bool) -> bool {
     let path = hit["path"].as_str().unwrap_or("");
     let sym = hit["symbol"].as_str();
-    exp.iter()
-        .any(|e| e.path == path && (path_only || e.symbol.is_none() || e.symbol.as_deref() == sym))
+    let repo = hit["repo"].as_str();
+    exp.iter().any(|e| {
+        e.path == path
+            && e.repo.as_deref().is_none_or(|r| Some(r) == repo)
+            && (path_only || e.symbol.is_none() || e.symbol.as_deref() == sym)
+    })
 }
 
 /// 1-based rank of the first matching hit.
@@ -248,7 +265,8 @@ fn search_url(base: &str, q: &str, repo: &str, mode: &str, o: &Opts) -> String {
         urlencoding::encode(q),
         o.k
     );
-    if !repo.is_empty() {
+    // "*" (or empty): every repo.
+    if !repo.is_empty() && repo != "*" {
         url += &format!("&repo={}", urlencoding::encode(repo));
     }
     if let Some(b) = &o.branch {
@@ -286,8 +304,13 @@ fn query(c: &Case, q: &str, mode: &str, o: &Opts) -> Outcome {
             .iter()
             .take(3)
             .map(|h| {
+                let r = if c.repo == "*" {
+                    format!("{}::", h["repo"].as_str().unwrap_or(""))
+                } else {
+                    String::new()
+                };
                 format!(
-                    "{}#{}",
+                    "{r}{}#{}",
                     h["path"].as_str().unwrap_or(""),
                     h["symbol"].as_str().unwrap_or("")
                 )
@@ -658,9 +681,16 @@ fn compare(pa: &str, pb: &str, verbose: bool) -> i32 {
 
 fn fmt_expected(e: &[Expect]) -> String {
     e.iter()
-        .map(|x| match &x.symbol {
-            Some(s) => format!("{}#{s}", x.path),
-            None => x.path.clone(),
+        .map(|x| {
+            let r = x
+                .repo
+                .as_deref()
+                .map(|r| format!("{r}::"))
+                .unwrap_or_default();
+            match &x.symbol {
+                Some(s) => format!("{r}{}#{s}", x.path),
+                None => format!("{r}{}", x.path),
+            }
         })
         .collect::<Vec<_>>()
         .join("|")
@@ -680,10 +710,12 @@ mod tests {
             c[0].expected,
             vec![
                 Expect {
+                    repo: None,
                     path: "src/a.rs".into(),
                     symbol: Some("parse".into())
                 },
                 Expect {
+                    repo: None,
                     path: "src/b.rs".into(),
                     symbol: None
                 }
@@ -706,6 +738,16 @@ mod tests {
         assert_eq!(rank(&hits[..2], &exp, false), None);
         let hit = json!({"path": "src/a.rs", "symbol": "parse"});
         assert!(hit_matches(&hit, &exp, false));
+        // Unscoped cases name the repo too.
+        let exp = parse_expected("api::src/a.rs#parse|web::src/b.rs");
+        assert_eq!(exp[0].repo.as_deref(), Some("api"));
+        assert_eq!(fmt_expected(&exp), "api::src/a.rs#parse|web::src/b.rs");
+        let hit = |r: &str| json!({"repo": r, "path": "src/a.rs", "symbol": "parse"});
+        assert!(hit_matches(&hit("api"), &exp, false));
+        assert!(!hit_matches(&hit("web"), &exp, false));
+        let o = parse_opts(&["c.tsv".to_string()]).unwrap();
+        assert!(!search_url("http://h", "q", "*", "hybrid", &o).contains("repo="));
+        assert!(search_url("http://h", "q", "api", "hybrid", &o).contains("&repo=api"));
     }
 
     #[test]

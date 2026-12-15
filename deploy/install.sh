@@ -28,7 +28,7 @@ check_env() {
     echo "write $f first (start from index.env.example), then run this again" >&2
     return 1
   fi
-  setting() { sed -n "s/^$1=//p" "$f" | tail -1; }
+  setting() { sed -n "s/^$1=//p" "$f" | tail -1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"; }
   for k in MUNINN_PG_URL MUNINN_EMBED_URL MUNINN_RERANK_URL MUNINN_REPOS_DIR MUNINN_INDEXD_TOKEN \
            MUNINN_WEBHOOK_SECRET MUNINN_TOKENS_FILE; do
     v=$(setting $k)

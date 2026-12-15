@@ -210,8 +210,8 @@ fn camel(a: &str, b: &str) -> String {
 /// (`verified` -> `verify`); identifiers are adjacent content-word pairs joined as
 /// `snake_case` and `camelCase` (on their base forms), plus `verb_object` when the second word
 /// was a verb form (`signature verified` -> `verify_signature`). BM25 splits identifiers into
-/// words again, but a camelCase join also adds the joined token (`webhooksignature`) that a
-/// `webhookSignature` identifier is indexed under.
+/// words again, but either join also adds the joined token (`webhooksignature`) that a
+/// `webhookSignature` or `webhook_signature` identifier is indexed under.
 pub fn heuristic_expand(q: &str) -> Expansion {
     let words = content_words(q);
     let mut keywords = Vec::new();

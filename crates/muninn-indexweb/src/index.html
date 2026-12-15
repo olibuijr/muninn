@@ -4,189 +4,438 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Muninn</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <style>
-:root{--bg:#fff;--panel:#f5f5f7;--fg:#1d1d1f;--mut:#6e6e73;--line:#d2d2d7;--tint:#0a64d8;--hl:#fff3b8;--ok:#1f8a3b;--bad:#c9302c}
-@media(prefers-color-scheme:dark){:root{--bg:#1e1e1e;--panel:#2a2a2c;--fg:#f5f5f7;--mut:#98989d;--line:#3a3a3c;--tint:#4c9dff;--hl:#5a4d10;--ok:#30d158;--bad:#ff6961}}
+:root{--bg:#fff;--panel:#f5f5f7;--fg:#1d1d1f;--mut:#6e6e73;--line:#d2d2d7;--tint:#0a64d8;--hl:#fff3b8;--ok:#1f8a3b;--bad:#c9302c;--warn:#a05a00}
+@media(prefers-color-scheme:dark){:root{--bg:#1e1e1e;--panel:#2a2a2c;--fg:#f5f5f7;--mut:#98989d;--line:#3a3a3c;--tint:#4c9dff;--hl:#5a4d10;--ok:#30d158;--bad:#ff6961;--warn:#ffb340}}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,-apple-system,sans-serif;display:flex;flex-direction:column;height:100dvh}
 header{display:flex;gap:12px;align-items:center;padding:8px 16px;border-bottom:1px solid var(--line);background:var(--panel)}
 header b{font-weight:600}
-#status{color:var(--mut);font-size:12px;margin-left:auto;text-align:right}
+#status{margin-left:auto;min-width:0;border:0;background:none;padding:2px 4px;color:var(--mut);font-size:12px;text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #status i{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--bad);margin-right:6px}
 #status i.ok{background:var(--ok)}
-.wrap{flex:1;display:flex;min-height:0}
-nav{width:260px;overflow:auto;border-right:1px solid var(--line);background:var(--panel);padding:8px}
-nav .item{padding:6px 8px;border-radius:6px;cursor:pointer}
+.wrap{flex:1;display:flex;min-height:0;position:relative}
+nav{width:260px;display:flex;flex-direction:column;border-right:1px solid var(--line);background:var(--panel);padding:8px;gap:6px}
+#rlist{flex:1;overflow:auto}
+nav .item{display:flex;gap:6px;align-items:flex-start;padding:6px 8px;border-radius:6px;cursor:pointer}
+nav .item input{margin:3px 0 0;flex:none}
+nav .item .nm{flex:1;min-width:0;word-break:break-all}
 nav .item.sel{background:var(--tint);color:#fff}
 nav .item small{display:block;color:var(--mut);font-size:11px}
-nav .item.sel small{color:#e6efff}
+nav .item.sel small,nav .item.sel .br{color:#e6efff}
+.badge{display:inline-block;font-size:10px;line-height:14px;padding:0 4px;margin-left:4px;border-radius:4px;border:1px solid currentColor;opacity:.85}
+.br{font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--mut)}
+.br:hover{text-decoration:underline}
 main{flex:1;min-width:0;display:flex;flex-direction:column}
-.bar{display:flex;gap:8px;padding:10px 16px;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+#browse,#file{flex:1;min-height:0;display:flex;flex-direction:column}
+form{border-bottom:1px solid var(--line)}
+.bar{display:flex;gap:8px;padding:10px 16px;flex-wrap:wrap;align-items:center}
+#opts{padding-top:0}
+#opts input{flex:1;min-width:140px}#opts input#ctx{flex:none;width:5.5em;min-width:0}
 input,select,button{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
-input[type=search],input#q{flex:1;min-width:160px}
+input#q{flex:1;min-width:160px}
 button{cursor:pointer}button.pri{background:var(--tint);border-color:var(--tint);color:#fff}
+label{color:var(--mut);font-size:12px;display:flex;gap:6px;align-items:center}
 .tabs{display:flex;gap:4px;padding:8px 16px 0}
 .tabs button{border:0;border-radius:6px 6px 0 0;background:none;color:var(--mut)}
 .tabs button.on{color:var(--tint);box-shadow:inset 0 -2px var(--tint)}
-#out{flex:1;overflow:auto;padding:8px 16px}
+#note{padding:6px 16px;color:var(--warn);font-size:13px;border-bottom:1px solid var(--line)}
+.out{flex:1;overflow:auto;padding:8px 16px}
 .hit{padding:8px 0;border-bottom:1px solid var(--line);cursor:pointer}
 .hit .m{color:var(--mut);font-size:12px}.hit .p{color:var(--tint);font-weight:500;word-break:break-all}
 pre,.code{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
 .hit pre{margin:4px 0 0;max-height:7.5em;overflow:hidden;white-space:pre-wrap;word-break:break-all}
 .muted{color:var(--mut)}
-#file{display:none;flex-direction:column;flex:1;min-height:0}
+.msg{margin:0;padding:8px 0}
+.err{color:var(--bad)}
 #file .top{padding:8px 16px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center}
 #file .top span{word-break:break-all}
 #src{flex:1;overflow:auto;padding:8px 0}
+#src .msg{padding:8px 16px}
+#src .lines{min-width:100%;width:max-content}
 .ln{display:flex;white-space:pre}.ln b{flex:none;width:56px;text-align:right;padding-right:12px;color:var(--mut);font-weight:400;user-select:none}
 .ln.h{background:var(--hl)}
 h4{margin:12px 0 4px;font-weight:600}
-@media(max-width:700px){nav{position:absolute;top:44px;bottom:0;left:0;z-index:2;width:78%;display:none}nav.open{display:block}#menu{display:inline-block!important}}
+#stats{border-bottom:1px solid var(--line);background:var(--panel);padding:8px 16px;font-size:12px;max-height:45vh;overflow:auto}
+#stats table{border-collapse:collapse}#stats td{padding:1px 14px 1px 0;vertical-align:top}#stats td:first-child{color:var(--mut);white-space:nowrap}
 #menu{display:none}
+@media(max-width:700px){nav{position:absolute;top:0;bottom:0;left:0;z-index:2;width:78%;display:none;box-shadow:4px 0 16px rgba(0,0,0,.25)}nav.open{display:flex}#menu{display:inline-block!important}}
 </style>
 </head>
 <body>
-<header><button id="menu">Repos</button><b>Muninn</b><div id="status"><i></i><span>connecting</span></div></header>
+<header><button id="menu" type="button">Repos</button><b>Muninn</b><button id="status" type="button" title="Index status (click for details)"><i></i><span>connecting</span></button></header>
 <div class="wrap">
-<nav id="repos"></nav>
+<nav id="repos"><input id="rf" type="search" placeholder="Filter repos" autocomplete="off" aria-label="Filter repos"><div id="rlist"></div></nav>
 <main>
-<div id="browse" style="display:flex;flex-direction:column;flex:1;min-height:0">
-<div class="tabs"><button data-t="search" class="on">Search</button><button data-t="sym">Symbols</button></div>
-<form class="bar" id="form">
-<input id="q" type="search" placeholder="Search code" autocomplete="off">
-<select id="mode"><option>hybrid</option><option>lexical</option><option>semantic</option></select>
-<select id="kind" style="display:none"><option>def</option><option>refs</option><option>callers</option><option>callees</option></select>
+<section id="stats" hidden></section>
+<div id="browse">
+<div class="tabs"><button type="button" data-t="search" class="on">Search</button><button type="button" data-t="sym">Symbols</button></div>
+<form id="form">
+<div class="bar">
+<input id="q" type="search" placeholder="Search code" autocomplete="off" aria-label="Query">
+<select id="mode" aria-label="Mode"><option>hybrid</option><option>lexical</option><option>semantic</option></select>
+<select id="kind" aria-label="Symbol query" hidden><option>def</option><option>refs</option><option>callers</option><option>callees</option></select>
+<select id="branch" aria-label="Branch" hidden></select>
+<button type="button" id="filters">Filters</button>
 <button class="pri">Go</button>
-</form>
-<div id="out"></div>
 </div>
-<div id="file"><div class="top"><button id="back">Back</button><span class="code" id="fname"></span></div><div id="src" class="code"></div></div>
+<div class="bar" id="opts" hidden>
+<input id="path" placeholder="Path glob, e.g. crates/**/*.rs" autocomplete="off" aria-label="Path glob">
+<input id="ck" placeholder="Chunk kind, e.g. function_item" list="cks" autocomplete="off" aria-label="Chunk kind">
+<datalist id="cks"><option>function_item</option><option>struct_item</option><option>impl_item</option><option>enum_item</option><option>function_declaration</option><option>method_declaration</option><option>class_declaration</option><option>method_definition</option><option>window</option></datalist>
+<input id="ex" placeholder="Exclude globs, comma separated" autocomplete="off" aria-label="Exclude globs">
+<label>Context <input id="ctx" type="number" min="0" max="50" placeholder="0" aria-label="Context lines"></label>
+</div>
+</form>
+<div id="note" hidden></div>
+<div id="out-search" class="out"></div>
+<div id="out-sym" class="out" hidden></div>
+</div>
+<div id="file" hidden><div class="top"><button id="back" type="button">Back</button><span class="code" id="fname"></span></div><div id="src" class="code"><p class="msg muted">Loading...</p></div></div>
 </main>
 </div>
 <script>
 "use strict";
 const $=s=>document.querySelector(s);
+const MODES=["hybrid","lexical","semantic"],SYMK=["def","refs","callers","callees"],TABS=["search","sym"];
 let TOKEN="";try{TOKEN=localStorage.getItem("ixweb_token")||""}catch(e){}
-let repos=[],S={tab:"search",q:"",repo:"",mode:"hybrid",kind:"def",file:null};
+let booted=false,repos=[],reposOk=false,reposP=null,reposErr=null,ready=null,epoch=null,restartAt=0,statusBusy=false,notes=[];
+const S={tab:"search",q:"",repo:"",branch:"",mode:"hybrid",kind:"def",path:"",ck:"",ctx:"",ex:"",file:null};
+// Q: the query of each tab; done: the request each tab's results were made for; ctl: in-flight requests.
+const Q={search:"",sym:""},done={search:null,sym:null},ctl={};
 function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
-async function api(name,params){
- if(!TOKEN){const t=prompt("Viewer token");if(!t)throw new Error("token required");TOKEN=t.trim();try{localStorage.setItem("ixweb_token",TOKEN)}catch(e){}}
- const r=await fetch("/api/"+name+(params?"?"+new URLSearchParams(params):""),{headers:{Authorization:"Bearer "+TOKEN}});
- if(r.status===401){TOKEN="";try{localStorage.removeItem("ixweb_token")}catch(e){}throw new Error("unauthorized")}
- if(!r.ok)throw new Error(name+": "+r.status+" "+(await r.text()).slice(0,200));
+class HttpError extends Error{constructor(m,status){super(m);this.status=status}}
+const selRepos=()=>S.repo.split(",").map(s=>s.trim()).filter(Boolean);
+const repoBy=n=>repos.find(r=>r.name===n);
+const short=s=>s?String(s).slice(0,7):"?";
+function dur(s){if(s<1)return Math.round(s*1000)+" ms";if(s<60)return Math.round(s)+" s";if(s<3600)return Math.round(s/60)+" min";return Math.floor(s/3600)+" h "+Math.round(s%3600/60)+" min"}
+const mb=b=>b==null?"?":(b/1048576).toFixed(0)+" MB";
+
+function askToken(){
+ const t=prompt("Viewer token");if(!t||!t.trim())return false;
+ TOKEN=t.trim();try{localStorage.setItem("ixweb_token",TOKEN)}catch(e){}
+ setTimeout(()=>{if(!reposOk)loadRepos();status()},0);return true;
+}
+function dropToken(){TOKEN="";try{localStorage.removeItem("ixweb_token")}catch(e){}}
+async function errText(r){
+ let t="";try{t=(await r.text()).trim()}catch(e){}
+ try{const j=JSON.parse(t);if(j&&(j.error||j.message))t=String(j.error||j.message)}catch(e){}
+ return t.slice(0,300);
+}
+async function api(name,params,signal){
+ if(!TOKEN&&!askToken())throw new HttpError("A viewer token is required.",401);
+ const r=await fetch("/api/"+name+(params?"?"+new URLSearchParams(params):""),{headers:{Authorization:"Bearer "+TOKEN},signal});
+ if(r.status===401){dropToken();throw new HttpError("The viewer token was not accepted.",401)}
+ if(!r.ok)throw new HttpError((await errText(r)||r.statusText||name+" failed")+" (HTTP "+r.status+")",r.status);
  return r;
 }
-const J=async(n,p)=>(await api(n,p)).json();
-function hashOut(){
+const J=async(n,p,s)=>(await api(n,p,s)).json();
+function errNode(e,cls){
+ const p=el("p","msg err"+(cls?" "+cls:""),e.message);
+ if(e.status===401){const b=el("button","","Enter token");b.type="button";b.onclick=()=>{if(askToken())refresh()};p.append(" ",b)}
+ return p;
+}
+function refresh(){if(S.file)loadFile(false);else if(S.q)run(false)}
+
+// SCIP symbol -> readable name: the last two descriptors, e.g. "App::status()".
+function scipName(s){
+ if(!s)return "";if(s.startsWith("local "))return s;
+ const p=s.split(" ");if(p.length<5)return s;
+ const d=p.slice(4).join(" ").replace(/impl#\[\x60?([^\]\x60]+)\x60?\]/g,"$1#").replace(/\x60/g,"").replace(/[.#/]+$/,"");
+ const parts=d.split(/[\/#]/).filter(Boolean);
+ return parts.slice(-2).join("::").replace(/\.$/,"");
+}
+function looksBinary(t){
+ const s=t.slice(0,8192);if(!s)return false;if(s.indexOf("\u0000")>=0)return true;
+ let bad=0;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if(c===0xfffd||(c<32&&c!==9&&c!==10&&c!==13&&c!==12))bad++}
+ return bad/s.length>0.02;
+}
+
+function key(t){t=t||S.tab;return JSON.stringify(t==="search"?[t,Q[t],S.repo,S.branch,S.mode,S.path,S.ck,S.ctx,S.ex]:[t,Q[t],S.repo,S.kind])}
+function hashOut(push){
  const p=new URLSearchParams();
- if(S.file){p.set("file",S.file.repo+":"+S.file.path+":"+(S.file.line||0));if(S.file.end>S.file.line)p.set("end",S.file.end);if(S.file.branch)p.set("b",S.file.branch)}
- else{if(S.q)p.set("q",S.q);if(S.repo)p.set("repo",S.repo);p.set("mode",S.mode);p.set("tab",S.tab);if(S.tab==="sym")p.set("kind",S.kind)}
- const h="#"+p.toString();if(location.hash!==h)history.replaceState(null,"",h);
+ if(S.file){const f=S.file;p.set("file",f.repo+":"+f.path+":"+(f.line||0));if(f.end>f.line)p.set("end",f.end);if(f.branch)p.set("b",f.branch)}
+ else{
+  if(S.q)p.set("q",S.q);if(S.repo)p.set("repo",S.repo);p.set("tab",S.tab);p.set("mode",S.mode);
+  if(S.tab==="sym")p.set("kind",S.kind);
+  for(const[k,v]of[["branch",S.branch],["path",S.path],["ck",S.ck],["ctx",S.ctx],["ex",S.ex]])if(v!=="")p.set(k,v);
+ }
+ const h="#"+p;if(location.hash===h)return;
+ if(push)history.pushState({ix:1},"",h);else history.replaceState(history.state,"",h);
 }
 function hashIn(){
- const p=new URLSearchParams(location.hash.slice(1));
- S.q=p.get("q")||"";S.repo=p.get("repo")||"";S.mode=p.get("mode")||"hybrid";S.tab=p.get("tab")||"search";S.kind=p.get("kind")||"def";
- const f=p.get("file");S.file=null;const en=+p.get("end")||0;
- if(f){const a=f.indexOf(":"),b=f.lastIndexOf(":");if(a>0&&b>a)S.file={repo:f.slice(0,a),path:f.slice(a+1,b),line:+f.slice(b+1)||0,end:en,branch:p.get("b")||""}}
+ const p=new URLSearchParams(location.hash.slice(1));notes=[];
+ const pick=(v,ok,def,what)=>{if(v==null||v==="")return def;if(ok.includes(v))return v;notes.push("Unknown "+what+" \""+v+"\", using "+def+".");return def};
+ S.tab=pick(p.get("tab"),TABS,"search","tab");S.mode=pick(p.get("mode"),MODES,"hybrid","mode");S.kind=pick(p.get("kind"),SYMK,"def","symbol query");
+ S.q=p.get("q")||"";S.repo=p.get("repo")||"";S.branch=p.get("branch")||"";S.path=p.get("path")||"";S.ck=p.get("ck")||"";S.ex=p.get("ex")||"";
+ const c=p.get("ctx");S.ctx="";
+ if(c!=null&&c!==""){if(/^\d+$/.test(c)&&+c<=50)S.ctx=String(+c);else notes.push("Context must be 0 to 50 lines; ignored \""+c+"\".")}
+ Q[S.tab]=S.q;
+ const f=p.get("file");S.file=null;
+ if(f){const a=f.indexOf(":"),b=f.lastIndexOf(":");
+  if(a>0&&b>a){const line=+f.slice(b+1)||0;S.file={repo:f.slice(0,a),path:f.slice(a+1,b),line,end:+p.get("end")||line,branch:p.get("b")||""}}
+  else notes.push("Bad file link \""+f+"\".")}
 }
+function readForm(){
+ S.q=$("#q").value.trim();Q[S.tab]=S.q;
+ if(MODES.includes($("#mode").value))S.mode=$("#mode").value;if(SYMK.includes($("#kind").value))S.kind=$("#kind").value;
+ S.path=$("#path").value.trim();S.ck=$("#ck").value.trim();S.ex=$("#ex").value.trim();
+ const c=$("#ctx").value.trim();S.ctx=c===""?"":String(Math.max(0,Math.min(50,Math.round(+c)||0)));
+}
+function repoWarn(){
+ if(!reposOk)return [];
+ const w=[],sel=selRepos(),bad=sel.filter(n=>!repoBy(n));
+ if(bad.length)w.push("Unknown repo"+(bad.length>1?"s":"")+": "+bad.join(", ")+". Pick one from the list.");
+ const one=sel.length===1?repoBy(sel[0]):null;
+ if(one&&S.branch&&!one.branches.some(b=>b.name===S.branch))w.push(one.name+" has no indexed branch \""+S.branch+"\".");
+ if(S.tab==="sym"&&sel.length>1)w.push("Symbols look in one repo at a time; searching all repos.");
+ return w;
+}
+function showNotes(){const n=$("#note"),all=notes.concat(repoWarn());n.replaceChildren(...all.map(t=>el("div","",t)));n.hidden=!all.length}
+function fillBranch(){
+ const b=$("#branch"),sel=selRepos(),one=sel.length===1?repoBy(sel[0]):null;
+ const names=one?one.branches.map(x=>x.name):[];if(S.branch&&!names.includes(S.branch))names.push(S.branch);
+ const first=el("option","",one?"default branch":"any branch");first.value="";
+ b.replaceChildren(first,...names.map(n=>el("option","",n)));b.value=S.branch;
+ b.hidden=S.tab!=="search"||!names.length;
+}
+function filterCount(){return [S.path,S.ck,S.ex,S.ctx].filter(v=>v!=="").length}
+let optsOpen=false;
 function sync(){
  $("#q").value=S.q;$("#mode").value=S.mode;$("#kind").value=S.kind;
+ $("#path").value=S.path;$("#ck").value=S.ck;$("#ex").value=S.ex;$("#ctx").value=S.ctx;
+ const s=S.tab==="search";
  document.querySelectorAll(".tabs button").forEach(b=>b.classList.toggle("on",b.dataset.t===S.tab));
- $("#mode").style.display=S.tab==="search"?"":"none";$("#kind").style.display=S.tab==="sym"?"":"none";
- $("#q").placeholder=S.tab==="search"?"Search code":"Symbol name";
- $("#browse").style.display=S.file?"none":"flex";$("#file").style.display=S.file?"flex":"none";
- renderRepos();
+ $("#mode").hidden=!s;$("#kind").hidden=s;$("#filters").hidden=!s;
+ const n=filterCount();$("#filters").textContent="Filters"+(n?" ("+n+")":"");$("#opts").hidden=!s||!(optsOpen||n);
+ $("#q").placeholder=s?"Search code":"Symbol name";
+ $("#out-search").hidden=!s;$("#out-sym").hidden=s;
+ $("#browse").hidden=!!S.file;$("#file").hidden=!S.file;
+ fillBranch();renderRepos();showNotes();
 }
 function renderRepos(){
- const n=$("#repos");n.replaceChildren();
- const all=el("div","item"+(S.repo?"":" sel"),"All repos");all.onclick=()=>pickRepo("");n.append(all);
+ const n=$("#rlist"),f=$("#rf").value.trim().toLowerCase(),sel=selRepos();
+ const all=el("div","item"+(sel.length?"":" sel"));all.append(el("span","nm",reposOk?"All repos ("+repos.length+")":"All repos"));all.onclick=()=>pickRepo("");
+ const rows=[all];
  for(const r of repos){
-  const d=el("div","item"+(S.repo===r.name?" sel":""),r.name+(r.loaded?"":" (not loaded)"));
-  const files=r.branches.reduce((a,b)=>Math.max(a,b.files),0);
-  const pct=r.chunks?Math.round(100*r.embedded/r.chunks):0;
-  d.append(el("small","",files+" files, "+r.chunks+" chunks, "+r.symbols+" symbols, "+pct+"% embedded"));
-  d.onclick=()=>pickRepo(r.name);n.append(d);
+  if(f&&!r.name.toLowerCase().includes(f))continue;
+  const on=sel.includes(r.name),d=el("div","item"+(on?" sel":""));
+  const cb=el("input");cb.type="checkbox";cb.checked=on;cb.title="Add to or remove from a multi-repo search";cb.setAttribute("aria-label","Select "+r.name);
+  cb.onclick=e=>{e.stopPropagation();toggleRepo(r.name)};
+  const body=el("div","nm");body.append(r.name);
+  const br=r.branches||[];
+  for(const[c,t]of[[!r.loaded,"not loaded"],[r.enabled===false,"disabled"],[r.registered===false,"unregistered"],[r.scip===false,"no SCIP"],[br.some(b=>b.stale),"stale"]])if(c)body.append(el("span","badge",t));
+  const files=br.reduce((a,b)=>Math.max(a,b.files||0),0),pct=r.chunks?Math.round(100*r.embedded/r.chunks):0;
+  body.append(el("small","",files+" files, "+r.chunks+" chunks, "+r.symbols+" symbols, "+pct+"% embedded"+(br.length>1?", "+br.length+" branches":"")));
+  d.title=br.map(b=>b.name+" "+short(b.indexed_sha)+(b.stale?" (head "+short(b.head_sha)+", stale)":"")).join("\n")||"no indexed branches";
+  if(on&&sel.length===1)for(const b of br){
+   const x=el("div","br",(S.branch===b.name?"> ":"")+b.name+" "+short(b.indexed_sha)+(b.stale?" (head "+short(b.head_sha)+", stale)":""));
+   x.title="Search branch "+b.name;x.onclick=e=>{e.stopPropagation();readForm();S.branch=S.branch===b.name?"":b.name;S.file=null;go(true)};body.append(x);
+  }
+  d.append(cb,body);d.onclick=()=>pickRepo(r.name);rows.push(d);
  }
+ if(!reposOk&&reposErr&&!reposP){const p=errNode(reposErr);if(reposErr.status!==401){const b=el("button","","Retry");b.type="button";b.onclick=()=>loadRepos();p.append(" ",b)}rows.push(p)}
+ else if(!reposOk)rows.push(el("p","msg muted","Loading repos..."));
+ else if(f&&rows.length===1)rows.push(el("p","msg muted","No repo matches."));
+ n.replaceChildren(...rows);
 }
-function pickRepo(r){S.repo=r;$("#repos").classList.remove("open");S.file=null;run()}
-function branchOf(repo){const r=repos.find(x=>x.name===repo);if(!r||!r.branches.length)return "";const b=r.branches.map(x=>x.name);return b.find(x=>x==="main")||b.find(x=>x==="master")||b[0]}
-function openFile(repo,path,line,branch,end){S.file={repo,path,line:line||0,end:end||line||0,branch:branch||branchOf(repo)};loadFile()}
-function hit(repo,path,range,sym,score,snip,line,branch){
- const d=el("div","hit");
- d.append(el("div","p",repo+" / "+path+(range?":"+range:"")));
- const m=[sym,score!=null?"score "+score.toFixed(3):"",branch].filter(Boolean).join("  ");
- if(m)d.append(el("div","m",m));
- if(snip)d.append(el("pre","",snip));
- d.onclick=()=>openFile(repo,path,line,branch,+String(range||"").split("-")[1]);return d;
+function closeMenu(){$("#repos").classList.remove("open")}
+function keepBranch(){const sel=selRepos(),one=sel.length===1?repoBy(sel[0]):null;if(S.branch&&!(one&&one.branches.some(b=>b.name===S.branch)))S.branch=""}
+function pickRepo(r){readForm();S.repo=r;keepBranch();closeMenu();S.file=null;go(true)}
+function toggleRepo(n){readForm();const s=selRepos(),i=s.indexOf(n);if(i>=0)s.splice(i,1);else s.push(n);S.repo=s.join(",");keepBranch();S.file=null;go(true)}
+function branchOf(repo){const r=repoBy(repo);if(!r||!r.branches.length)return "";const b=r.branches.map(x=>x.name);return b.find(x=>x==="main")||b.find(x=>x==="master")||b[0]}
+// Show the state in S: a file, a tab whose results are current, or run the tab's query.
+function go(push){
+ if(S.file)return loadFile(push);
+ if(S.q&&done[S.tab]!==key())return run(push);
+ if(!S.q){if(ctl[S.tab])ctl[S.tab].abort();done[S.tab]=key();$("#out-"+S.tab).replaceChildren(el("p","msg muted",S.tab==="search"?"Enter a query.":"Enter a symbol name."))}
+ sync();hashOut(push);
 }
-async function run(){
- S.file=null;S.q=$("#q").value.trim();S.mode=$("#mode").value;S.kind=$("#kind").value;sync();hashOut();
- const out=$("#out");out.replaceChildren();
- if(!S.q){out.append(el("p","muted","Enter a query."));return}
- out.append(el("p","muted","Searching..."));
+
+function hitNode(o){
+ const d=el("div","hit");d.tabIndex=0;
+ d.append(el("div","p",o.repo+" / "+o.path+(o.start?":"+o.start+(o.end&&o.end!==o.start?"-"+o.end:""):"")));
+ const m=[o.rank?"#"+o.rank:"",o.rel!=null?o.rel.toFixed(2):"",o.label,o.branch?"@ "+o.branch:""].concat(o.flags||[]).filter(Boolean).join("  ");
+ if(m){const x=el("div","m",m);if(o.raw!=null)x.title=o.mode+" score "+o.raw+" (shown relative to the top hit)";d.append(x)}
+ if(o.snip)d.append(el("pre","",o.snip));
+ d.onclick=()=>openFile(o.repo,o.path,o.start,o.branch,o.end);d.onkeydown=e=>{if(e.key==="Enter")d.onclick()};
+ return d;
+}
+async function searchInto(f,signal){
+ const p={q:S.q,mode:S.mode,k:30};
+ for(const[k,v]of[["repo",S.repo],["branch",S.branch],["path",S.path],["kind",S.ck],["context",S.ctx],["exclude",S.ex]])if(v!=="")p[k]=v;
+ const d=await J("search",p,signal),hits=d.hits||[],top=hits.reduce((a,h)=>Math.max(a,h.score||0),0);
+ if(d.error)f.append(el("p","msg err",d.error));
+ hits.forEach((h,i)=>f.append(hitNode({repo:h.repo,path:h.path,start:h.start_line,end:h.end_line,branch:h.branch,
+  label:[h.symbol,h.kind].filter(Boolean).join(" "),rank:i+1,rel:top>0?(h.score||0)/top:null,raw:h.score,mode:d.mode||S.mode,snip:h.snippet,
+  flags:[h.stale?"stale":"",h.embed_pending?"embedding":"",h.indexing?"indexing":""]})));
+ if(d.busy_repos&&d.busy_repos.length)f.append(el("p","msg muted","Busy (skipped): "+d.busy_repos.join(", ")));
+ if(!hits.length)f.append(el("p","msg muted","No hits."+(repoWarn().length?" "+repoWarn()[0]:"")));
+}
+async function symInto(f,signal){
+ const p={name:S.q,kind:S.kind,limit:100},sel=selRepos();if(sel.length===1)p.repo=sel[0];
+ const d=await J("symbol",p,signal);
+ if(d.error)f.append(el("p","msg err",d.error));
+ const defs=d.definitions||[];
+ if(S.kind!=="def"&&defs.length)f.append(el("h4","","Definitions"));
+ for(const x of defs)f.append(hitNode({repo:x.repo,path:x.path,start:x.start_line,end:x.end_line,label:x.name+" ("+x.kind+")",snip:x.doc}));
+ if(S.kind!=="def"){
+  const rows=d.references||d.callers||d.callees||[];
+  f.append(el("h4","",{refs:"References",callers:"Callers",callees:"Callees"}[S.kind]+" ("+rows.length+")"));
+  for(const x of rows){
+   const label=S.kind==="callers"?"in "+(scipName(x.caller)||x.caller_name):S.kind==="callees"?"calls "+(scipName(x.callee)||x.callee_name):scipName(x.symbol);
+   f.append(hitNode({repo:x.repo,path:x.path,start:x.line,label:label+(x.col!=null?"  col "+x.col:"")}));
+  }
+ }
+ if(!defs.length)f.append(el("p","msg muted","No symbol found."));
+}
+async function run(push){
+ S.file=null;Q[S.tab]=S.q;sync();hashOut(push);
+ const tab=S.tab,out=$("#out-"+tab);done[tab]=key();
+ if(ctl[tab])ctl[tab].abort();const c=ctl[tab]=new AbortController();
+ if(!S.q){out.replaceChildren(el("p","msg muted",tab==="search"?"Enter a query.":"Enter a symbol name."));return}
+ out.replaceChildren(el("p","msg muted","Searching..."));
  try{
   const f=document.createDocumentFragment();
-  if(S.tab==="search"){
-   const p={q:S.q,mode:S.mode,k:30};if(S.repo)p.repo=S.repo;
-   const d=await J("search",p);
-   for(const h of d.hits||[])f.append(hit(h.repo,h.path,h.start_line+"-"+h.end_line,h.symbol,h.score,h.snippet,h.start_line,h.branch));
-   if(d.busy_repos&&d.busy_repos.length)f.append(el("p","muted","Busy (skipped): "+d.busy_repos.join(", ")));
-   if(!(d.hits||[]).length)f.append(el("p","muted","No hits."));
-  }else{
-   const p={name:S.q,kind:S.kind,limit:100};if(S.repo)p.repo=S.repo;
-   const d=await J("symbol",p);
-   if(d.error)f.append(el("p","muted",d.error));
-   const defs=d.definitions||[];
-   if(S.kind!=="def"&&defs.length){f.append(el("h4","","Definitions"))}
-   for(const x of defs)f.append(hit(x.repo,x.path,x.start_line+"-"+x.end_line,x.name+" ("+x.kind+")",null,x.doc,x.start_line));
-   const rows=d.references||d.callers||d.callees||[];
-   if(S.kind!=="def"){f.append(el("h4","",S.kind[0].toUpperCase()+S.kind.slice(1)+" ("+rows.length+")"));
-    for(const x of rows)f.append(hit(x.repo,x.path,String(x.line),x.caller_name||x.callee_name||x.symbol,null,null,x.line))}
-   if(!defs.length)f.append(el("p","muted","No symbol found."));
-  }
-  out.replaceChildren(f);
- }catch(e){out.replaceChildren(el("p","muted",e.message))}
+  await(tab==="search"?searchInto(f,c.signal):symInto(f,c.signal));
+  if(ctl[tab]!==c)return;// a newer request replaced this one
+  out.replaceChildren(f);out.scrollTop=0;
+ }catch(e){
+  if(ctl[tab]!==c||e.name==="AbortError")return;
+  done[tab]=null;out.replaceChildren(errNode(e));
+ }
 }
-async function loadFile(){
- sync();hashOut();
- const f=S.file,src=$("#src");$("#fname").textContent=f.repo+" / "+f.path+(f.branch?" @ "+f.branch:"");
- src.replaceChildren(el("p","muted","Loading..."));
+function openFile(repo,path,line,branch,end){S.file={repo,path,line:line||0,end:end||line||0,branch:branch||branchOf(repo)};closeMenu();loadFile(true)}
+function renderFile(t,f,force){
+ const src=$("#src");
+ if(!force&&looksBinary(t)){
+  const p=el("p","msg muted","Binary file ("+t.length+" characters as text), not shown. ");
+  const b=el("button","","Show anyway");b.type="button";b.onclick=()=>renderFile(t,f,true);p.append(b);src.replaceChildren(p);return;
+ }
+ const lines=t.split("\n");if(lines[lines.length-1]==="")lines.pop();
+ const end=Math.max(f.line,f.end||f.line),w=el("div","lines");
+ lines.forEach((s,i)=>{const n=i+1,d=el("div","ln"+(f.line&&n>=f.line&&n<=end?" h":""));d.id="L"+n;d.append(el("b","",n),el("span","",s));w.append(d)});
+ const kids=[w];
+ if(f.line>lines.length)kids.unshift(el("p","msg err","Line "+f.line+" is past the end of this file ("+lines.length+" lines); the index may be older than the file."));
+ src.replaceChildren(...kids);
+ const g=document.getElementById("L"+f.line);if(g)g.scrollIntoView({block:"center"});else src.scrollTop=0;
+}
+async function loadFile(push){
+ const f=S.file,src=$("#src");sync();hashOut(push);
+ $("#fname").textContent=f.repo+" / "+f.path+(f.branch?" @ "+f.branch:"");
+ if(ctl.file)ctl.file.abort();const c=ctl.file=new AbortController();
+ if(reposOk&&!repoBy(f.repo)){src.replaceChildren(el("p","msg err","Unknown repo \""+f.repo+"\"; it is not indexed."));return}
+ if(!f.branch&&reposOk){src.replaceChildren(el("p","msg err",f.repo+" has no indexed branch to read "+f.path+" from."));return}
+ src.replaceChildren(el("p","msg muted","Loading..."));
  try{
-  const t=await(await api("file",{repo:f.repo,branch:f.branch,path:f.path})).text();
-  const lines=t.split("\n");if(lines[lines.length-1]==="")lines.pop();
-  let end=f.end||f.line;const fr=document.createDocumentFragment();
-  
-  lines.forEach((s,i)=>{const n=i+1,d=el("div","ln"+(f.line&&n>=f.line&&n<=Math.max(f.line,end)?" h":""));d.id="L"+n;d.append(el("b","",n),el("span","",s));fr.append(d)});
-  src.replaceChildren(fr);
-  const g=$("#L"+f.line);if(g)g.scrollIntoView({block:"center"});
- }catch(e){src.replaceChildren(el("p","muted",e.message))}
+  const t=await(await api("file",{repo:f.repo,branch:f.branch,path:f.path},c.signal)).text();
+  if(ctl.file!==c)return;renderFile(t,f,false);
+ }catch(e){
+  if(ctl.file!==c||e.name==="AbortError")return;
+  let m=e.message;
+  if(e.status===404)m="Cannot open "+f.path+" on "+f.repo+" @ "+f.branch+": "+m+". The file may have moved since it was indexed, or the branch cannot be read.";
+  else if(e.status===413)m="This file is too large to show: "+m;
+  src.replaceChildren(errNode(new HttpError(m,e.status)));
+ }
+}
+
+function statusLine(d){
+ const i=d.ingest||{},ic=d.index_cache||{},p=[];
+ if(Date.now()-restartAt<60000)p.push("indexd restarted");
+ const known=ic.known!=null?ic.known:(reposOk?repos.length:null),res=ic.resident!=null?ic.resident:d.repos;
+ p.push((res!=null?res:"?")+"/"+(known!=null?known:"?")+" repos resident");
+ if(d.to_load&&d.loaded<d.to_load)p.push("warming "+d.loaded+"/"+d.to_load);
+ const a=i.active;
+ if(a)p.push("indexing "+a.repo+"@"+a.branch+" "+a.done+"/"+a.total+(i.files_per_min?", "+Math.round(i.files_per_min)+" files/min":"")+(i.eta_s!=null?", ETA "+dur(i.eta_s):""));
+ else if(i.active_repo)p.push("indexing "+i.active_repo+" "+i.files_done+"/"+i.files_total);
+ const qn=i.queued_jobs!=null?i.queued_jobs:(i.queue||[]).length;if(qn)p.push(qn+" queued");else if(i.queued)p.push("queued");
+ if(d.embed_pending)p.push(d.embed_pending+" embeds pending");
+ if(d.stale)p.push(d.stale+" stale");
+ if(d.missing&&d.missing.length)p.push(d.missing.length+" missing");
+ if(d.last_index_lag_ms!=null)p.push("lag "+dur(d.last_index_lag_ms/1000));
+ return p.join(" · ");
 }
 async function status(){
- const s=$("#status");
+ if(statusBusy)return;statusBusy=true;
+ const s=$("#status"),dot=s.firstChild,txt=s.lastChild;
  try{
+  if(!TOKEN){dot.className="";txt.textContent="sign in";return}
   const r=await fetch("/api/readyz",{headers:{Authorization:"Bearer "+TOKEN}});
-  if(r.status===401){s.lastChild.textContent="token required";s.firstChild.className="";return}
-  const d=await r.json(),i=d.ingest||{};
-  s.firstChild.className=r.ok?"ok":"";
-  const parts=[(d.repos??"?")+" repos loaded"];
-  if(i.active_repo)parts.push("ingesting "+i.active_repo+" "+i.files_done+"/"+i.files_total);
-  if(i.queued)parts.push("queued");
-  if(d.to_load&&d.loaded<d.to_load)parts.push("loading "+d.loaded+"/"+d.to_load);
-  s.lastChild.textContent=parts.join(", ");
- }catch(e){s.lastChild.textContent="offline";s.firstChild.className=""}
+  if(r.status===401){dropToken();dot.className="";txt.textContent="token rejected, sign in";return}
+  const d=await r.json();ready=d;dot.className=r.ok?"ok":"";
+  if(d.epoch!=null){if(epoch!=null&&d.epoch!==epoch){restartAt=Date.now();loadRepos()}epoch=d.epoch}
+  txt.textContent=statusLine(d);s.title="Index status (click for details)\n"+txt.textContent;
+  if(!$("#stats").hidden)renderStats();
+ }catch(e){dot.className="";txt.textContent="offline"}
+ finally{statusBusy=false}
 }
-async function loadRepos(){
- try{repos=(await J("repos")).repos||[]}catch(e){$("#out").replaceChildren(el("p","muted",e.message))}
- sync();
+function promSummary(t){
+ const tot={},sum={},cnt={};
+ for(const l of t.split("\n")){
+  if(!l||l[0]==="#")continue;const m=l.match(/^([A-Za-z_:][\w:]*)(\{[^}]*\})?\s+(\S+)/);if(!m)continue;
+  const n=m[1],lb=m[2]||"",v=+m[3];
+  if(n.endsWith("_bucket"))continue;
+  if(n.endsWith("_sum")){sum[n.slice(0,-4)+lb]=v;continue}
+  if(n.endsWith("_count")){cnt[n.slice(0,-6)+lb]=v;continue}
+  tot[n+lb]=v;
+ }
+ const out=Object.entries(tot).map(([k,v])=>[k,String(v)]);
+ for(const k in cnt)out.push([k,cnt[k]+" (avg "+(cnt[k]?(sum[k]||0)/cnt[k]:0).toFixed(2)+(k.includes("_seconds")?" s":"")+")"]);
+ return out.map(([k,v])=>[k.replace(/^muninn_/,"").replace(/"/g,""),v]);
 }
-document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{S.tab=b.dataset.t;sync();$("#out").replaceChildren();hashOut()});
-$("#form").onsubmit=e=>{e.preventDefault();run()};
-$("#back").onclick=()=>{S.file=null;sync();hashOut()};
-$("#menu").onclick=()=>$("#repos").classList.toggle("open");
-addEventListener("hashchange",()=>{hashIn();sync();S.file?loadFile():S.q&&run()});
+async function renderStats(){
+ const box=$("#stats");if(box.hidden)return;
+ const d=ready||{},i=d.ingest||{},ic=d.index_cache||{},rows=[],add=(k,v)=>rows.push([k,String(v)]);
+ if(!ready)add("Status","not loaded yet");
+ else{
+  add("indexd up since",d.epoch?new Date(d.epoch).toLocaleString():"?");
+  add("Index cache",(ic.resident!=null?ic.resident:d.repos)+"/"+(ic.known!=null?ic.known:"?")+" repos resident, "+mb(ic.resident_bytes)+" of "+(ic.budget_bytes?mb(ic.budget_bytes):"unlimited")+", "+(ic.loads||0)+" loads, "+(ic.evictions||0)+" evictions");
+  add("Warm-up",(d.loaded!=null?d.loaded:"?")+"/"+(d.to_load!=null?d.to_load:"?"));
+  const a=i.active;add("Ingest",a?a.kind+" "+a.repo+"@"+a.branch+" "+a.done+"/"+a.total+" files, "+dur((a.elapsed_ms||0)/1000)+" elapsed":"idle");
+  add("Throughput",(i.files_per_min||0)+" files/min"+(i.eta_s!=null?", ETA "+dur(i.eta_s):""));
+  add("Queue",(i.queue||[]).map(x=>x.repo+"@"+x.branch).join(", ")||"empty");
+  add("Embeddings",(d.embed_pending||0)+" pending, "+(d.embed_failed||0)+" failed, "+(d.embedded_backfill||0)+" backfilled");
+  add("Stale branches",d.stale||0);add("Missing repos",(d.missing||[]).join(", ")||"none");
+  add("Last index lag",d.last_index_lag_ms!=null?dur(d.last_index_lag_ms/1000):"?");
+  add("Pushes",d.pushes||0);add("Search cache",(d.cache_hits||0)+" hits, "+(d.cache_size||0)+" entries");
+  for(const[g,lanes]of Object.entries(d.queues||{}))add(g+" lanes",Object.entries(lanes).map(([l,v])=>l+": "+v.waiting+" waiting, avg "+v.avg_wait_ms+" ms, "+v.served+" served").join("; "));
+ }
+ try{for(const[k,v]of promSummary(await(await api("metrics")).text()))add(k,v)}catch(e){add("metrics",e.message)}
+ const tb=el("table");for(const[k,v]of rows){const tr=el("tr");tr.append(el("td","",k),el("td","",v));tb.append(tr)}
+ if(!box.hidden)box.replaceChildren(el("b","","Index status"),tb);
+}
+function loadRepos(){
+ if(reposP)return reposP;
+ reposP=(async()=>{
+  reposErr=null;renderRepos();
+  try{repos=(await J("repos")).repos||[];reposOk=true;reposErr=null}
+  catch(e){if(!reposOk){reposP=null;reposErr=e;renderRepos();return}}
+  reposP=null;renderRepos();fillBranch();showNotes();
+  if(booted&&S.file&&!S.file.branch){S.file.branch=branchOf(S.file.repo);loadFile(false)}
+ })();
+ return reposP;
+}
+
+document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{
+ if(b.dataset.t===S.tab)return;readForm();const q=S.q;S.tab=b.dataset.t;
+ if(!Q[S.tab]&&q)Q[S.tab]=q;S.q=Q[S.tab];go(true);
+});
+$("#form").onsubmit=e=>{e.preventDefault();readForm();notes=[];done[S.tab]=null;go(true)};
+for(const id of["#mode","#kind"])$(id).onchange=()=>{readForm();if(S.q)go(true);else{sync();hashOut(false)}};
+$("#branch").onchange=()=>{readForm();S.branch=$("#branch").value;if(S.q)go(true);else{sync();hashOut(false)}};
+$("#filters").onclick=()=>{optsOpen=!optsOpen||!!filterCount();readForm();sync();if(!$("#opts").hidden)$("#path").focus()};
+$("#back").onclick=()=>{if(history.state&&history.state.ix)history.back();else{S.file=null;go(true)}};
+$("#menu").onclick=e=>{e.stopPropagation();$("#repos").classList.toggle("open")};
+$("#rf").oninput=renderRepos;
+$("#status").onclick=()=>{if(!TOKEN){askToken();return}const b=$("#stats");b.hidden=!b.hidden;if(!b.hidden){b.replaceChildren(el("p","msg muted","Loading..."));renderStats()}};
+document.addEventListener("click",e=>{const n=$("#repos");if(n.classList.contains("open")&&!n.contains(e.target))closeMenu()});
+addEventListener("popstate",()=>{hashIn();go(false)});
 (async()=>{
  hashIn();sync();await loadRepos();status();setInterval(status,5000);
- if(S.file){if(!S.file.branch)S.file.branch=branchOf(S.file.repo);loadFile()}else if(S.q)run();
+ if(S.file&&!S.file.branch)S.file.branch=branchOf(S.file.repo);
+ booted=true;go(false);
 })();
 </script>
 </body>

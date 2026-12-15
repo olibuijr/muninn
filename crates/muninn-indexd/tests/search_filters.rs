@@ -1,7 +1,7 @@
 use muninn_indexd::{App, router};
 use serde_json::Value;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 fn git(dir: &std::path::Path, args: &[&str]) {
     let s = Command::new("git")
@@ -62,10 +62,7 @@ fn setup() -> Arc<App> {
             .collect(),
         None,
     );
-    app.indexes
-        .lock()
-        .unwrap()
-        .insert("demo".into(), Arc::new(Mutex::new(ix)));
+    app.indexes.insert("demo", ix);
     app
 }
 

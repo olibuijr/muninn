@@ -20,12 +20,21 @@ With the MCP server (tools `mcp__muninn__*`):
 | An identifier (function, type, constant) | `symbol_lookup` |
 | Who calls it, what it calls | `explain_symbol` |
 | Code by concept, or an exact string (`mode: lexical`) | `code_search` |
+| Every match of a regex or exact string, `path:line` | `grep` (`fixed`, `ignore_case`, `path` glob) |
+| The symbols of one file, with line ranges | `outline` |
 | Not sure where the answer lives | `search_all` (code, symbols and memory, fused) |
 | A file at a branch | `read_file` |
-| Which repos are indexed | `list_repos` |
+| Which repos are indexed, and whether they are fresh | `list_repos` |
 | Past decisions, gotchas, how-tos | `recall` |
 | Store a durable fact | `remember` |
 | Retract one of your own facts | `forget` |
+
+The index tools default to the repo of your checkout (the MCP client sends it; Codex passes
+`cwd`). Pass `repo="*"` to search every repo, or `repo="api,web"` for a few; `exclude` drops
+paths by glob (`**/tests/**,*.md`), and test or vendored files already rank a little lower unless
+your query mentions them. Answers are compact text; follow the `next:` lines
+for the exact follow-up call, and heed `stale`, `indexing` or `embed_pending` flags (the index may
+lag the code). A wrong repo, path or symbol comes back with the nearest names.
 
 Without MCP, the CLI does the same (add `--json` for machine-readable output):
 
@@ -43,7 +52,8 @@ muninn doctor            # daemons reachable, tokens valid
 1. **Recall first.** For any non-trivial task, `recall` with the task plus two or three concrete
    nouns (repo, service, error string). Treat hits as leads: check them against the code.
 2. **Index before grep** in indexed repos: `symbol_lookup` for names, `code_search` for
-   concepts. Fall back to grep when the index returns nothing useful.
+   concepts, the `grep` tool for every match of a pattern. Fall back to local grep when the
+   index returns nothing useful.
 3. **Remember at the end**, at most three facts per task: decisions and why, root causes,
    gotchas, how-tos, user preferences. One self-contained sentence or short paragraph each.
    - `type`: `semantic` for facts, `procedural` for how-tos and rules.

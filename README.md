@@ -16,7 +16,8 @@ search your code by meaning, follow symbols through their callers, and recall wh
 sessions decided, without each one re-reading the codebase from scratch.
 
 - **Hybrid code search.** BM25 and embeddings fused by reciprocal rank, then a cross-encoder
-  reranker. Chunks follow the syntax tree (functions, impls, classes), not fixed windows.
+  reranker; a search over many repos ranks them together on one scale. Chunks follow the syntax
+  tree (functions, impls, classes), not fixed windows.
 - **Symbols and call graphs.** SCIP indexes (rust-analyzer, scip-typescript) give definitions,
   references, callers and callees; `explain_symbol` answers "who calls this".
 - **Instant reindex.** A git hook on each bare mirror reindexes the changed files on every push.
@@ -24,7 +25,8 @@ sessions decided, without each one re-reading the codebase from scratch.
 - **Shared agent memory.** Facts, decisions and how-tos with scopes (global, project, agent),
   Postgres row-level security per token, near-duplicate and conflict detection, a review queue,
   supersession, an append-only audit log, and weekly consolidation. Secrets are refused.
-- **Agent-native.** An MCP server with nine tools, a CLI with `--json`, a bundled agent skill and
+- **Agent-native.** An MCP server with eleven tools that default to the caller's checkout and
+  answer in compact text with `next:` hints, a CLI with `--json`, a bundled agent skill and
   Claude Code / Codex hooks that inject relevant memories into each prompt.
 - **Yours.** Rust services, Postgres with pgvector, and any OpenAI-compatible model server
   (llama.cpp works). Nothing leaves your network.
@@ -43,11 +45,11 @@ sessions decided, without each one re-reading the codebase from scratch.
 
 | Binary | What it does |
 |---|---|
-| `muninn-indexd` | Indexes bare mirrors on push; `/search`, `/symbol`, `/graph`, `/file`, `/repos` |
+| `muninn-indexd` | Indexes bare mirrors on push (queued, self-healing); `/search`, `/symbol`, `/graph`, `/file`, `/repos`, `/grep`, `/outline`, `/metrics` |
 | `muninn-memoryd` | Memory store: `/remember`, `/recall`, `/forget`, `/review`; `lifecycle` jobs |
 | `muninn-mcp` | Streamable-HTTP MCP server over both, scoped per token |
 | `muninn-indexweb` | Browser viewer for repos, search, symbols and files |
-| `muninn-watch` | Sends uncommitted edits in named checkouts to indexd |
+| `muninn-watch` | Sends uncommitted edits in enrolled checkouts to indexd (inotify, adaptive polling) |
 | `muninn-scip` | Builds SCIP symbol indexes outside indexd (big Rust workspaces need GBs) |
 | `muninn` | CLI for agents and people: search, symbol, recall, remember, review, eval, hooks |
 
@@ -88,15 +90,32 @@ printf '%s' "$tok" | sha256sum               # goes into tokens.json
   "scopes": ["index:read", "memory:read", "memory:write", "memory:forget"]}]
 ```
 
-Enroll repos by mirroring them into `MUNINN_REPOS_DIR` and running the backfill once:
+Enroll a working checkout on the index host with one command:
+
+```sh
+muninn enroll ~/src/api            # [--name api] [--no-watch] [--scip|--no-scip] [--force]
+muninn status                      # readiness, ingest progress with ETA, stale repos, metrics
+muninn unenroll api                # [--purge] drops its index data, [--unhook] removes the hook
+```
+
+`enroll` creates the bare mirror in `MUNINN_REPOS_DIR` (`git clone --bare`) if it is missing,
+gives the mirror its indexd hook, adds an `index` remote to the checkout and installs a
+`reference-transaction` hook there that pushes every branch update to the mirror (an existing
+hook of yours is refused unless `--force`, which keeps it as `reference-transaction.pre-muninn`).
+Then it registers the repo with indexd (`POST /repos`), which indexes HEAD; `muninn-watch` picks
+up the checkout within a minute unless `--no-watch`. No restart is needed.
+
+Mirrors of repos you do not work on locally still go the old way:
 
 ```sh
 git clone --mirror https://github.com/you/api ~/.local/share/muninn/repos/api.git
 ~/.local/share/muninn/backfill.sh api        # installs the push hook and indexes HEAD
 ```
 
-From then on every push (or `git fetch`) into the mirror reindexes the changed files.
-`muninn-enroll.timer` picks up new mirrors every 15 minutes.
+From then on every push (or `git fetch`) into the mirror reindexes the changed files; a push
+that never arrives is caught by a reconcile pass within 5 minutes. `muninn-enroll.timer` picks
+up new mirrors every 15 minutes, and `POST /repos` registers one without a restart (see
+[deploy/README.md](deploy/README.md#repos)).
 
 ## Connect agents
 
@@ -111,8 +130,18 @@ fetches the header through `muninn mcp-header`, so the token is not written into
 installs the hooks (`~/.claude/settings.json` for Claude Code, `~/.codex/hooks.json` for Codex,
 merged with any hooks already there) and the skill, and runs `muninn doctor`.
 
-MCP tools: `code_search`, `symbol_lookup`, `explain_symbol`, `search_all`, `read_file`,
-`list_repos`, `recall`, `remember`, `forget`. A token only sees the tools its scopes allow.
+MCP tools: `code_search`, `grep`, `outline`, `symbol_lookup`, `explain_symbol`, `search_all`,
+`read_file`, `list_repos`, `recall`, `remember`, `forget`. A token only sees the tools its scopes
+allow.
+
+The index tools default to the caller's repo: `muninn mcp-header` sends `X-Muninn-Repo` (the
+checkout's `index` remote, else its main directory name) and `X-Muninn-Cwd` with the bearer, and
+clients without a headers helper (Codex) can pass a `cwd` argument. `repo="*"` searches every repo
+(`code_search` also takes a comma list, `repo="api,web"`, and `exclude` path globs);
+a search with no hits in the default repo is repeated over all of them. Results come back as
+compact text (`repo:path:start-end symbol` and a numbered snippet) with `next:` lines naming the
+exact follow-up call, flags for stale branches, running or queued ingest and pending embeddings,
+and errors that name the nearest repo, path or symbol when one is wrong.
 
 ## Use with AI agents
 
@@ -132,8 +161,9 @@ muninn remember "Deploys need the staging tag" --type procedural --source issue:
 ## CLI
 
 ```
-muninn search <query> [--repo R] [--branch B] [--mode lexical|semantic|hybrid] [-k N]
-muninn symbol <name> [--repo R]          muninn repos
+muninn search <query> [--repo R|R1,R2] [--branch B] [--mode lexical|semantic|hybrid] [-k N] [--exclude GLOBS]
+muninn symbol <name> [--repo R]          muninn repos       muninn status
+muninn enroll <path> [--name N] [--no-watch]   muninn unenroll <name> [--purge]
 muninn recall <query> [--scope S] [-k N] muninn remember <text> [--type T] [--scope S] ...
 muninn forget <id>                       muninn review list|approve|reject|approve-all
 muninn doctor                            muninn skill        muninn hook prompt|pre|post

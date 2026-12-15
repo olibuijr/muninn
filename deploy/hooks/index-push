@@ -1,0 +1,9 @@
+#!/bin/sh
+# Muninn: after a local branch update (commit, merge, rebase, reset), push it to the bare index
+# mirror; the mirror's own hook asks muninn-indexd to reindex the changed files.
+[ "$1" = committed ] || exit 0
+refs=$(awk '$3 ~ /^refs\/heads\// {print $3}')
+[ -n "$refs" ] || exit 0
+git remote get-url index >/dev/null 2>&1 || exit 0
+( for r in $refs; do git push -q -f index "$r:$r" >/dev/null 2>&1; done ) </dev/null >/dev/null 2>&1 &
+exit 0

@@ -2,15 +2,16 @@ use axum::{
     Json, Router,
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use hmac::{Hmac, KeyInit, Mac};
-use muninn_core::{Change, Embedder, Index, Mode, PgStore, Reranker};
+use muninn_core::{Embedder, Index, Mode, PgStore, RepoRow, Reranker};
+use queue::{Job, JobKind, Progress};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     process::Command,
     sync::{
@@ -20,10 +21,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub use muninn_core::Change;
+
 const MAX_FILE: usize = 512 * 1024;
-/// Ingest collects prepared files until this many chunk texts are pending, then embeds them in one
-/// `embed()` call (the embedder still splits it into EMBED_BATCH requests).
-const INGEST_EMBED_TEXTS: usize = muninn_core::EMBED_BATCH * 4;
+/// Files whose blobs one `git cat-file --batch` reads before they are chunked and embedded, so a
+/// full index of a large repo never holds more than this many file texts at once.
+pub const BLOB_WINDOW: usize = 200;
+/// How long /readyz (and the status gauges of /metrics) reuse one computed status.
+const STATUS_TTL: Duration = Duration::from_secs(5);
 const EXCLUDED: &[&str] = &[
     ".env",
     ".pem",
@@ -37,6 +42,10 @@ const EXCLUDED: &[&str] = &[
 ];
 
 pub mod graph;
+pub mod grep;
+pub mod metrics;
+pub mod queue;
+pub mod repos;
 pub mod symbols;
 
 type GraphEntry = (String, Arc<Vec<u8>>);
@@ -45,15 +54,18 @@ pub struct App {
     pub graph_cache: Mutex<HashMap<String, GraphEntry>>,
     pub repos_dir: PathBuf,
     pub secret: Option<String>,
-    pub indexes: Mutex<HashMap<String, Arc<Mutex<Index>>>>,
-    pub gate: Arc<tokio::sync::Semaphore>,
-    pub queued: AtomicU64,
-    pub active: Mutex<Option<(String, u64)>>,
+    /// Repo indexes, loaded on first use and evicted under MUNINN_INDEX_BUDGET_MB.
+    pub indexes: muninn_core::IndexCache,
+    /// Ingest jobs waiting for the worker thread (every reindex goes through it).
+    pub queue: queue::Queue,
+    worker: std::sync::Once,
+    /// Jobs running now: the worker's, plus any direct `index_push` call.
+    pub running: Mutex<Vec<Arc<Progress>>>,
+    /// Files per minute of the last finished job.
+    last_rate: Mutex<f64>,
     pub load_done: AtomicU64,
     pub embed_done: AtomicU64,
     pub load_total: AtomicU64,
-    pub files_done: AtomicU64,
-    pub files_total: AtomicU64,
     pub lag_ms: AtomicU64,
     pub pushes: AtomicU64,
     pub store: Option<Arc<PgStore>>,
@@ -61,6 +73,31 @@ pub struct App {
     pub rr: Option<Box<dyn Reranker>>,
     /// Normalized /search query -> response; cleared on every index mutation.
     pub qcache: Mutex<QueryCache>,
+    /// Registered repos (`ix_repos`) by name; see `App::repo_allowed`.
+    pub registry: Mutex<HashMap<String, RepoRow>>,
+    /// (repo, branch) -> commit it was last fully indexed at (`ix_heads`, kept in memory).
+    pub heads: Mutex<HashMap<(String, String), String>>,
+    /// (repo, branch) the last reconcile found behind its mirror ref.
+    pub stale: Mutex<Vec<(String, String)>>,
+    pub metrics: metrics::Metrics,
+    status_cache: Mutex<Option<(Instant, StatusCode, Value)>>,
+    /// The GET /repos list, rebuilt at most every `REPOS_TTL` by one caller while the others
+    /// get the previous one: each build counts every chunk and runs git per repo (~0.3 s), and
+    /// concurrent MCP sessions used to queue up behind each other's builds.
+    pub(crate) repos_cache: muninn_core::flight::Refreshing<(), Arc<Vec<Value>>>,
+    /// Working-tree texts of the live overlay by (repo, path): Some(text) for an edited file,
+    /// None for one deleted in the working tree. Written through to `ix_live_files`.
+    pub live_texts: Mutex<HashMap<(String, String), Option<String>>>,
+    /// Repos whose stored live texts were read into `live_texts`.
+    live_loaded: Mutex<HashSet<String>>,
+    /// One lock per graph key being built, so concurrent requests build it once.
+    graph_building: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// `graph_version` (it sums over every file row), reused for `GRAPH_VERSION_TTL`.
+    graph_ver: Mutex<Option<(Instant, String)>>,
+    req_seq: AtomicU64,
+    /// Process start (unix ms), reported as `epoch` in /readyz so muninn-watch re-posts its
+    /// snapshots after a restart.
+    pub epoch: u64,
 }
 
 const QC_CAP: usize = 256;
@@ -190,10 +227,56 @@ fn git(dir: &PathBuf, args: &[&str]) -> Option<Vec<u8>> {
     o.status.success().then_some(o.stdout)
 }
 
-/// Reads `paths` at `rev` through one `git cat-file --batch` process (one process per push instead
-/// of one `git show` per file). None for a path that is missing, not a blob, larger than MAX_FILE or
-/// not UTF-8.
+/// `rev` as a full commit id, or None when it names no commit in `dir`.
+pub fn resolve_commit(dir: &PathBuf, rev: &str) -> Option<String> {
+    if rev.is_empty() || rev.starts_with('-') || rev.chars().all(|c| c == '0') {
+        return None;
+    }
+    let out = git(
+        dir,
+        &["rev-parse", "-q", "--verify", &format!("{rev}^{{commit}}")],
+    )?;
+    let s = String::from_utf8(out).ok()?.trim().to_string();
+    object_id(&s).then_some(s)
+}
+
+/// The branch HEAD points at (`main` for `refs/heads/main`).
+pub fn head_branch(dir: &PathBuf) -> Option<String> {
+    let out = git(dir, &["symbolic-ref", "-q", "HEAD"])?;
+    let s = String::from_utf8(out).ok()?;
+    s.trim().strip_prefix("refs/heads/").map(String::from)
+}
+
+/// Branch -> commit of every `refs/heads/*` in `dir`.
+pub fn mirror_heads(dir: &PathBuf) -> HashMap<String, String> {
+    let out = git(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)",
+            "refs/heads",
+        ],
+    )
+    .unwrap_or_default();
+    String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|l| {
+            let (r, sha) = l.split_once('\0')?;
+            Some((r.strip_prefix("refs/heads/")?.to_string(), sha.to_string()))
+        })
+        .collect()
+}
+
+/// Reads `paths` at `rev` through one `git cat-file --batch` process (one process per window of
+/// files instead of one `git show` per file). None for a path that is missing, not a blob, larger
+/// than MAX_FILE or not UTF-8; see `read_blobs_checked` to tell those from a failed read.
 fn read_blobs(dir: &PathBuf, rev: &str, paths: &[String]) -> Vec<Option<String>> {
+    read_blobs_checked(dir, rev, paths).unwrap_or_else(|| vec![None; paths.len()])
+}
+
+/// `read_blobs`, but None when git could not be started or its stream broke, so a failed read
+/// is never taken for a deleted or binary file.
+fn read_blobs_checked(dir: &PathBuf, rev: &str, paths: &[String]) -> Option<Vec<Option<String>>> {
     use std::io::{BufReader, BufWriter, Write};
     use std::process::Stdio;
     // A newline would split the request line; such paths cannot be asked for.
@@ -202,9 +285,9 @@ fn read_blobs(dir: &PathBuf, rev: &str, paths: &[String]) -> Vec<Option<String>>
         .collect();
     let mut out: Vec<Option<String>> = vec![None; paths.len()];
     if ask.is_empty() {
-        return out;
+        return Some(out);
     }
-    let Ok(mut child) = Command::new("git")
+    let mut child = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(["cat-file", "--batch"])
@@ -212,14 +295,13 @@ fn read_blobs(dir: &PathBuf, rev: &str, paths: &[String]) -> Vec<Option<String>>
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return out;
-    };
+        .ok()?;
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
         let _ = child.wait();
-        return out;
+        return None;
     };
+    let mut broken = false;
     std::thread::scope(|s| {
         // Write requests on their own thread: git answers while it reads, so writing everything
         // first would deadlock once both pipe buffers are full.
@@ -237,15 +319,103 @@ fn read_blobs(dir: &PathBuf, rev: &str, paths: &[String]) -> Vec<Option<String>>
             match read_batch_entry(&mut r) {
                 Some(b) => out[i] = b,
                 None => {
-                    // Broken stream: stop git so the writer cannot block; the rest stays None.
+                    // Broken stream: stop git so the writer cannot block.
                     let _ = child.kill();
+                    broken = true;
                     break;
                 }
             }
         }
     });
     let _ = child.wait();
-    out
+    (!broken).then_some(out)
+}
+
+/// One ingest job's changes as a stream for `muninn_core::ingest::ingest`: the deletes, then the
+/// upserts, whose blobs one `git cat-file --batch` reads `BLOB_WINDOW` files at a time, so a full
+/// index never holds more than one window of file texts. A blob that is binary, oversize or not
+/// UTF-8 becomes a delete (it must not stay indexed). A failed read sets `failed` and ends the
+/// stream. `size_hint` reports the count known from the path lists (exact unless a read fails),
+/// so core's bulk mode can still tell a large push.
+struct BlobStream<'a> {
+    dir: &'a PathBuf,
+    commit: &'a str,
+    deletes: std::vec::IntoIter<String>,
+    upserts: &'a [String],
+    /// Upserts not yet read.
+    next: usize,
+    window: std::vec::IntoIter<Change>,
+    failed: &'a Mutex<bool>,
+}
+
+impl Iterator for BlobStream<'_> {
+    type Item = Change;
+
+    fn next(&mut self) -> Option<Change> {
+        if let Some(path) = self.deletes.next() {
+            return Some(Change::Delete { path });
+        }
+        loop {
+            if let Some(c) = self.window.next() {
+                return Some(c);
+            }
+            if self.next >= self.upserts.len() || *self.failed.lock().unwrap() {
+                return None;
+            }
+            let end = (self.next + BLOB_WINDOW).min(self.upserts.len());
+            let paths = &self.upserts[self.next..end];
+            self.next = end;
+            let Some(blobs) = read_blobs_checked(self.dir, self.commit, paths) else {
+                *self.failed.lock().unwrap() = true;
+                return None;
+            };
+            self.window = paths
+                .iter()
+                .zip(blobs)
+                .map(|(path, blob)| match blob {
+                    Some(text) => Change::Upsert {
+                        path: path.clone(),
+                        text,
+                    },
+                    None => Change::Delete { path: path.clone() },
+                })
+                .collect::<Vec<_>>()
+                .into_iter();
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if *self.failed.lock().unwrap() {
+            return (0, Some(0));
+        }
+        let n = self.deletes.len() + self.window.len() + (self.upserts.len() - self.next);
+        (n, Some(n))
+    }
+}
+
+/// The ingest embedder as indexd's metrics see it: times each call and counts (and logs) the
+/// texts it returned no vector for, in the pipeline's embed stage and in bulk mode's fill alike.
+struct MeteredEmbedder<'a> {
+    app: &'a App,
+    inner: &'a dyn Embedder,
+    repo: &'a str,
+}
+
+impl Embedder for MeteredEmbedder<'_> {
+    fn embed(&self, texts: &[String]) -> Vec<Vec<f32>> {
+        let t = Instant::now();
+        let v = self.inner.embed(texts);
+        if !texts.is_empty() {
+            self.app.metrics.observe(
+                "muninn_embed_seconds",
+                &[("lane", "ingest")],
+                t.elapsed().as_secs_f64(),
+            );
+            self.app
+                .note_embed_failures(Some(self.repo), "ingest", texts.len(), &v);
+        }
+        v
+    }
 }
 
 /// One `git cat-file --batch` response: `<sha> <type> <size>\n<bytes>\n`, or `<name> missing\n`
@@ -272,34 +442,56 @@ fn read_batch_entry(r: &mut impl std::io::BufRead) -> Option<Option<String>> {
     Some(String::from_utf8(buf).ok())
 }
 
-/// Changes between two revs; `before` None or all-zero means full tree at `after`.
-pub fn git_changes(dir: &PathBuf, before: Option<&str>, after: &str) -> Vec<Change> {
+/// Paths that change between `base` and `after`: (deleted, upserted). With `base` None or all
+/// zero, every path of the tree at `after` is an upsert. Excluded and ignored paths are left out
+/// of the upserts. None when git fails (unknown revision, broken mirror), which callers must not
+/// take for "nothing changed". Paths are NUL-separated, so unusual names arrive unquoted.
+pub fn plan_changes(
+    dir: &PathBuf,
+    base: Option<&str>,
+    after: &str,
+) -> Option<(Vec<String>, Vec<String>)> {
     let zero = |s: &str| s.chars().all(|c| c == '0');
-    let mut out = Vec::new();
-    let mut upserts: Vec<String> = Vec::new();
-    match before.filter(|b| !zero(b)) {
+    let (mut deletes, mut upserts) = (Vec::new(), Vec::new());
+    match base.filter(|b| !zero(b)) {
         None => {
-            let ls = git(dir, &["ls-tree", "-r", "--name-only", after]).unwrap_or_default();
-            upserts.extend(String::from_utf8_lossy(&ls).lines().map(String::from));
+            let ls = git(dir, &["ls-tree", "-r", "-z", "--name-only", after])?;
+            upserts.extend(
+                ls.split(|b| *b == 0)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| String::from_utf8_lossy(p).into_owned()),
+            );
         }
         Some(b) => {
-            let d =
-                git(dir, &["diff", "--name-status", "--no-renames", b, after]).unwrap_or_default();
-            for l in String::from_utf8_lossy(&d).lines() {
-                if let Some((st, p)) = l.split_once('\t') {
-                    if st == "D" {
-                        out.push(Change::Delete { path: p.into() });
-                    } else {
-                        upserts.push(p.into());
-                    }
+            let d = git(
+                dir,
+                &["diff", "--name-status", "--no-renames", "-z", b, after],
+            )?;
+            let mut f = d.split(|b| *b == 0).filter(|p| !p.is_empty());
+            while let (Some(st), Some(p)) = (f.next(), f.next()) {
+                let p = String::from_utf8_lossy(p).into_owned();
+                if st == b"D" {
+                    deletes.push(p);
+                } else {
+                    upserts.push(p);
                 }
             }
         }
     }
     let ignore = read_ignore(dir, after);
-    let paths: Vec<String> = upserts
+    upserts.retain(|p| !excluded(p) && !ignore_match(&ignore, p));
+    Some((deletes, upserts))
+}
+
+/// Changes between two revs with every upserted text read; `before` None or all-zero means the
+/// full tree at `after`. Ingest itself reads the texts window by window (`BLOB_WINDOW`).
+pub fn git_changes(dir: &PathBuf, before: Option<&str>, after: &str) -> Vec<Change> {
+    let Some((deletes, paths)) = plan_changes(dir, before, after) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Change> = deletes
         .into_iter()
-        .filter(|p| !excluded(p) && !ignore_match(&ignore, p))
+        .map(|path| Change::Delete { path })
         .collect();
     let blobs = read_blobs(dir, after, &paths);
     for (p, blob) in paths.into_iter().zip(blobs) {
@@ -346,31 +538,28 @@ fn ignore_match(pats: &[String], path: &str) -> bool {
     })
 }
 
+/// Removes a running job's progress from `App::running` when the job ends, panics included.
+struct RunningGuard<'a> {
+    list: &'a Mutex<Vec<Arc<Progress>>>,
+    p: Arc<Progress>,
+}
+
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        self.list
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|x| !Arc::ptr_eq(x, &self.p));
+    }
+}
+
 impl App {
     pub fn new(repos_dir: PathBuf, secret: Option<String>) -> Arc<Self> {
-        Arc::new(Self {
-            repos_dir,
-            secret,
-            graph_cache: Default::default(),
-            indexes: Default::default(),
-            gate: Arc::new(tokio::sync::Semaphore::new(1)),
-            queued: AtomicU64::new(0),
-            active: Mutex::new(None),
-            load_done: AtomicU64::new(0),
-            embed_done: AtomicU64::new(0),
-            load_total: AtomicU64::new(0),
-            files_done: AtomicU64::new(0),
-            files_total: AtomicU64::new(0),
-            lag_ms: AtomicU64::new(0),
-            pushes: AtomicU64::new(0),
-            store: None,
-            emb: None,
-            rr: None,
-            qcache: Default::default(),
-        })
+        Self::with_backends(repos_dir, secret, None, None, None)
     }
 
-    /// Attach Postgres storage and load previously indexed repos from it.
+    /// Attach Postgres storage and the model clients. Call `init_registry` before serving and
+    /// `load_repos` to load previously indexed repos.
     pub fn with_backends(
         repos_dir: PathBuf,
         secret: Option<String>,
@@ -382,50 +571,81 @@ impl App {
             repos_dir,
             secret,
             graph_cache: Default::default(),
-            indexes: Default::default(),
-            gate: Arc::new(tokio::sync::Semaphore::new(1)),
-            queued: AtomicU64::new(0),
-            active: Mutex::new(None),
+            indexes: muninn_core::IndexCache::new(
+                store.clone(),
+                muninn_core::cache::budget_from_env(),
+            ),
+            queue: Default::default(),
+            worker: std::sync::Once::new(),
+            running: Default::default(),
+            last_rate: Mutex::new(0.0),
             load_done: AtomicU64::new(0),
             embed_done: AtomicU64::new(0),
             load_total: AtomicU64::new(0),
-            files_done: AtomicU64::new(0),
-            files_total: AtomicU64::new(0),
             lag_ms: AtomicU64::new(0),
             pushes: AtomicU64::new(0),
             store,
             emb,
             rr,
             qcache: Default::default(),
+            registry: Default::default(),
+            heads: Default::default(),
+            stale: Default::default(),
+            metrics: Default::default(),
+            status_cache: Mutex::new(None),
+            repos_cache: Default::default(),
+            live_texts: Default::default(),
+            live_loaded: Default::default(),
+            graph_building: Default::default(),
+            graph_ver: Mutex::new(None),
+            req_seq: AtomicU64::new(0),
+            epoch: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
         })
     }
 
-    /// Load previously indexed repos from Postgres one at a time, off the request path.
+    /// Registers every previously indexed repo and loads them from Postgres one at a time, off
+    /// the request path, while they fit MUNINN_INDEX_BUDGET_MB; the rest load on first use.
+    /// Repos disabled in the registry stay unregistered and unloaded.
     pub fn load_repos(&self) {
         let Some(s) = &self.store else { return };
         // The store only holds enrolled repos (webhook-indexed), so load all of them; a prefix filter
         // here silently dropped enrolled repos from search after every restart.
-        let repos: Vec<String> = s.repos();
+        let repos: Vec<String> = s
+            .repos()
+            .into_iter()
+            .filter(|r| !self.repo_disabled(r))
+            .collect();
         self.load_total.store(repos.len() as u64, Ordering::Relaxed);
+        for r in &repos {
+            self.indexes.register(r);
+            self.note_default_branch(r);
+        }
+        self.share_default_branches(&repos);
         for r in repos {
-            if !self.indexes.lock().unwrap().contains_key(&r) {
-                let ix = Arc::new(Mutex::new(Index::with_store(&r, s.clone())));
-                self.indexes.lock().unwrap().entry(r).or_insert(ix);
+            if self.indexes.preload(&r) {
                 self.clear_query_cache();
             }
             self.load_done.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Enrolled mirrors (webhook hook installed) that hold no indexed files: the store was reset or a
-    /// push was lost. Sorted.
+    /// Enrolled mirrors (webhook hook installed, or registered with `POST /repos`) that hold no
+    /// indexed files: the store was reset or a push was lost. Sorted.
     pub fn missing_repos(&self) -> Vec<String> {
-        let loaded: std::collections::HashSet<String> = self
-            .store
-            .as_ref()
-            .map(|s| s.repos())
-            .unwrap_or_default()
-            .into_iter()
+        let loaded: HashSet<String> = match &self.store {
+            Some(s) => s.repos().into_iter().collect(),
+            None => self.indexes.names().into_iter().collect(),
+        };
+        let registered: Vec<String> = self
+            .registry
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| r.enabled)
+            .map(|r| r.name.clone())
             .collect();
         let mut v: Vec<String> = std::fs::read_dir(&self.repos_dir)
             .into_iter()
@@ -438,36 +658,88 @@ impl App {
                     .strip_suffix(".git")
                     .map(String::from)
             })
-            .filter(|r| !loaded.contains(r) && index_allowed(r))
+            .chain(registered.into_iter().filter(|r| self.repo_dir(r).exists()))
+            .filter(|r| !loaded.contains(r) && self.repo_allowed(r))
             .collect();
         v.sort();
+        v.dedup();
         v
     }
 
-    /// Re-indexes every missing enrolled repo at its HEAD branch, one at a time (startup self-heal).
-    pub fn heal_missing(&self) {
-        for repo in self.missing_repos() {
+    /// Records `repo`'s default branch (its mirror's HEAD) with the index cache, so unfiltered
+    /// searches show a chunk that is on several branches under it. Returns it.
+    pub fn note_default_branch(&self, repo: &str) -> Option<String> {
+        let head = head_branch(&self.repo_dir(repo));
+        self.indexes.set_default_branch(repo, head.as_deref());
+        head
+    }
+
+    /// Tells the store which branches' lines win for chunk definitions (/symbols/chunk,
+    /// explain_symbol without SCIP): the default branches of `repos`.
+    fn share_default_branches(&self, repos: &[String]) {
+        if let Some(s) = &self.store {
+            let v: std::collections::BTreeSet<String> = repos
+                .iter()
+                .filter_map(|r| self.indexes.default_branch(r))
+                .collect();
+            s.set_preferred_branches(v.into_iter().collect());
+        }
+    }
+
+    /// The branch a request without one reads: the mirror's HEAD branch, else main.
+    pub fn default_branch(&self, repo: &str) -> String {
+        self.indexes
+            .default_branch(repo)
+            .or_else(|| head_branch(&self.repo_dir(repo)))
+            .unwrap_or_else(|| "main".into())
+    }
+
+    /// Queues a full walk of every committed branch with file rows stored before per-file line
+    /// spans were kept (`ix_files.spans` null). Their hits showed the lines of the first file
+    /// version that produced each chunk (content hashes do not cover the position), so a
+    /// function that moved kept reporting its old lines. The walk re-chunks those files (no
+    /// embedding: the chunks exist) and rewrites the rows. Returns the queued (repo, branch).
+    pub fn heal_spans(self: &Arc<Self>) -> Vec<(String, String)> {
+        let Some(s) = &self.store else {
+            return vec![];
+        };
+        let mut out = Vec::new();
+        for (repo, branch) in s.branches_without_spans() {
+            if branch == muninn_core::LIVE || !self.repo_allowed(&repo) {
+                continue;
+            }
             let dir = self.repo_dir(&repo);
-            let git = |args: &[&str]| {
-                std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&dir)
-                    .args(args)
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            };
-            let (Some(head), Some(sha)) = (
-                git(&["symbolic-ref", "--short", "-q", "HEAD"]),
-                git(&["rev-parse", "-q", "--verify", "HEAD"]),
-            ) else {
+            let Some(sha) = resolve_commit(&dir, &format!("refs/heads/{branch}")) else {
                 continue;
             };
-            let n = self.index_push(&repo, &head, None, &sha);
+            let mut job = Job::new(JobKind::Heal, &repo, &branch, &sha);
+            job.full = true;
+            self.enqueue(job);
+            out.push((repo, branch));
+        }
+        if !out.is_empty() {
             eprintln!(
                 "{}",
-                json!({"event": "healed", "repo": repo, "branch": head, "files": n})
+                json!({"event": "heal_spans_queued", "branches": out.len(),
+                    "first": out.iter().take(20).map(|(r, b)| format!("{r}@{b}")).collect::<Vec<_>>()})
+            );
+        }
+        out
+    }
+
+    /// Queues a full index of every missing enrolled repo at its HEAD branch (startup self-heal).
+    pub fn heal_missing(self: &Arc<Self>) {
+        for repo in self.missing_repos() {
+            let dir = self.repo_dir(&repo);
+            let (Some(head), Some(sha)) = (head_branch(&dir), resolve_commit(&dir, "HEAD")) else {
+                continue;
+            };
+            let mut job = Job::new(JobKind::Heal, &repo, &head, &sha);
+            job.full = true;
+            let (position, _) = self.enqueue(job);
+            eprintln!(
+                "{}",
+                json!({"event": "heal_queued", "repo": repo, "branch": head, "position": position})
             );
         }
     }
@@ -492,6 +764,7 @@ impl App {
                         .map(|t| e.embed(std::slice::from_ref(t)).pop().unwrap_or_default())
                         .collect();
                 }
+                self.note_embed_failures(None, "backfill", texts.len(), &vs);
                 for (r, v) in b.iter().zip(vs) {
                     if v.len() == muninn_core::pg::DIM {
                         s.set_emb(&r.0, &r.1, &v);
@@ -508,6 +781,35 @@ impl App {
         }
     }
 
+    /// Counts and logs chunk texts the embedder returned no vector for. They are stored without
+    /// one (`emb_v` 0) and `embed_missing` retries them; this makes the failure visible.
+    pub fn note_embed_failures(
+        &self,
+        repo: Option<&str>,
+        stage: &str,
+        asked: usize,
+        got: &[Vec<f32>],
+    ) -> usize {
+        let ok = got
+            .iter()
+            .take(asked)
+            .filter(|v| v.len() == muninn_core::pg::DIM)
+            .count();
+        let failed = asked - ok;
+        if failed > 0 {
+            self.metrics.inc(
+                "muninn_embed_failed_total",
+                &[("stage", stage)],
+                failed as f64,
+            );
+            eprintln!(
+                "{}",
+                json!({"event": "embed_failed", "stage": stage, "repo": repo, "texts": failed, "of": asked})
+            );
+        }
+        failed
+    }
+
     /// Chunks still waiting for a current-version embedding (0 once the backfill is done).
     pub fn embed_pending(&self) -> i64 {
         self.store.as_ref().map_or(0, |s| s.missing_emb_count())
@@ -518,7 +820,26 @@ impl App {
         self.qcache.lock().unwrap().clear();
     }
 
+    /// Whether any ingest job is running (search results then change file by file).
+    pub fn ingesting(&self) -> bool {
+        self.running.lock().map(|r| !r.is_empty()).unwrap_or(true)
+    }
+
+    /// Nothing queued, nothing running.
+    pub fn ingest_idle(&self) -> bool {
+        self.queue.idle() && !self.ingesting()
+    }
+
     pub fn repo_dir(&self, name: &str) -> PathBuf {
+        if let Some(m) = self
+            .registry
+            .lock()
+            .unwrap()
+            .get(name)
+            .and_then(|r| r.mirror.clone())
+        {
+            return PathBuf::from(m);
+        }
         let bare = self.repos_dir.join(format!("{name}.git"));
         if bare.exists() {
             bare
@@ -527,99 +848,289 @@ impl App {
         }
     }
 
-    pub fn index_push(&self, repo: &str, branch: &str, before: Option<&str>, after: &str) -> usize {
-        if !index_allowed(repo) {
-            eprintln!(
-                "{}",
-                json!({"event": "skipped", "repo": repo, "reason": "not in MUNINN_INDEX_ONLY"})
-            );
-            return 0;
+    /// Whether `repo` may be indexed: its registry row decides; a repo without one is allowed
+    /// when `MUNINN_INDEX_ONLY` is unset or lists it (on start every listed name is seeded).
+    pub fn repo_allowed(&self, repo: &str) -> bool {
+        match self.registry.lock().unwrap().get(repo) {
+            Some(r) => r.enabled,
+            None => index_allowed(repo),
         }
-        let changes = git_changes(&self.repo_dir(repo), before, after);
-        let n = changes.len();
-        self.files_total.store(n as u64, Ordering::Relaxed);
-        self.files_done.store(0, Ordering::Relaxed);
-        *self.active.lock().unwrap() = Some((repo.into(), now_ms()));
-        let ix = self
-            .indexes
+    }
+
+    /// Disabled on purpose (`DELETE /repos/{name}`).
+    pub fn repo_disabled(&self, repo: &str) -> bool {
+        self.registry
             .lock()
             .unwrap()
-            .entry(repo.into())
-            .or_insert_with(|| {
-                Arc::new(Mutex::new(match &self.store {
-                    Some(s) => Index::with_store(repo, s.clone()),
-                    None => Index::new(repo),
-                }))
-            })
-            .clone();
-        // Lock per file and embed outside the lock, so searches and live edits interleave with ingest.
-        // Prepared files wait until INGEST_EMBED_TEXTS texts are pending, then embed in one call.
-        let mut pending: Vec<(muninn_core::Prepared, Vec<String>)> = Vec::new();
-        let mut pending_texts = 0;
-        for ch in changes {
-            match ch {
-                Change::Delete { path } => {
-                    ix.lock().unwrap().delete(branch, &path);
-                    self.files_done.fetch_add(1, Ordering::Relaxed);
-                }
-                Change::Upsert { path, text } => {
-                    let prepared = ix.lock().unwrap().prepare(branch, &path, &text);
-                    match prepared {
-                        Some(p) => {
-                            let texts = p.texts();
-                            pending_texts += texts.len();
-                            pending.push((p, texts));
-                            if pending_texts >= INGEST_EMBED_TEXTS {
-                                self.embed_commit(&ix, &mut pending);
-                                pending_texts = 0;
-                            }
-                        }
-                        None => {
-                            self.files_done.fetch_add(1, Ordering::Relaxed);
+            .get(repo)
+            .is_some_and(|r| !r.enabled)
+    }
+
+    /// Whether indexd runs SCIP for `repo` after a push to main/master.
+    pub fn scip_enabled(&self, repo: &str) -> bool {
+        self.registry
+            .lock()
+            .unwrap()
+            .get(repo)
+            .is_none_or(|r| r.scip)
+    }
+
+    /// Adds `job` to the ingest queue (folded into a waiting job of the same branch) and makes
+    /// sure the worker runs. Returns (1-based position, folded).
+    pub fn enqueue(self: &Arc<Self>, job: Job) -> (usize, bool) {
+        let r = self.queue.push(job);
+        self.start_worker();
+        r
+    }
+
+    /// Starts the single ingest worker once. It holds the app only while it runs a job, and
+    /// exits when the app is dropped.
+    fn start_worker(self: &Arc<Self>) {
+        self.worker.call_once(|| {
+            let weak = Arc::downgrade(self);
+            let spawned = std::thread::Builder::new()
+                .name("muninn-ingest".into())
+                .spawn(move || {
+                    loop {
+                        let Some(app) = weak.upgrade() else { break };
+                        if let Some(job) = app.queue.pop_wait(Duration::from_secs(1)) {
+                            app.run_job(job);
+                            app.queue.finish();
                         }
                     }
-                }
+                });
+            if let Err(e) = spawned {
+                eprintln!(
+                    "{}",
+                    json!({"event": "ingest_worker_failed", "error": e.to_string()})
+                );
             }
+        });
+    }
+
+    /// Runs one queued job on the ingest lane, records its outcome, and starts SCIP after a
+    /// push to main/master. A panic is logged and the worker carries on.
+    pub fn run_job(self: &Arc<Self>, job: Job) {
+        let t = Instant::now();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            muninn_core::with_lane(muninn_core::Lane::Ingest, || self.index_job(&job))
+        }));
+        let (result, n) = match r {
+            Ok(Ok(n)) => ("ok", n),
+            Ok(Err(e)) => {
+                eprintln!(
+                    "{}",
+                    json!({"event": "ingest_failed", "repo": job.repo, "branch": job.branch, "kind": job.kind, "error": e})
+                );
+                // A job that stopped part-way may have committed some files.
+                self.clear_query_cache();
+                ("error", 0)
+            }
+            Err(_) => {
+                self.clear_query_cache();
+                eprintln!(
+                    "{}",
+                    json!({"event": "ingest_panicked", "repo": job.repo, "branch": job.branch, "kind": job.kind})
+                );
+                ("panic", 0)
+            }
+        };
+        let kind = job.kind.as_str();
+        self.metrics.inc(
+            "muninn_ingest_jobs_total",
+            &[("kind", kind), ("result", result)],
+            1.0,
+        );
+        self.metrics.observe(
+            "muninn_ingest_job_seconds",
+            &[("kind", kind)],
+            t.elapsed().as_secs_f64(),
+        );
+        self.lag_ms
+            .store(now_ms().saturating_sub(job.queued_ms), Ordering::Relaxed);
+        if job.kind == JobKind::Push {
+            self.pushes.fetch_add(1, Ordering::Relaxed);
         }
-        self.embed_commit(&ix, &mut pending);
+        if result == "ok" && (n > 0 || job.kind != JobKind::Reconcile) {
+            eprintln!(
+                "{}",
+                json!({"event": "indexed", "repo": job.repo, "branch": job.branch, "kind": job.kind,
+                    "files": n, "ms": t.elapsed().as_millis() as u64})
+            );
+        }
+        let scip_after = match job.kind {
+            JobKind::Push | JobKind::Enroll => true,
+            JobKind::Reconcile | JobKind::Heal | JobKind::Initial => false,
+        } || (job.kind == JobKind::Reconcile && n > 0);
+        let default_branch = || {
+            self.indexes
+                .default_branch(&job.repo)
+                .is_some_and(|b| b == job.branch)
+        };
+        if result == "ok"
+            && scip_after
+            && (job.branch == "main" || job.branch == "master" || default_branch())
+            && std::env::var("MUNINN_SCIP").as_deref() != Ok("0")
+            && self.scip_enabled(&job.repo)
+        {
+            let (a3, r3, b3) = (self.clone(), job.repo.clone(), job.branch.clone());
+            std::thread::spawn(move || match symbols::index_repo(&a3, &r3, &b3) {
+                Ok(v) => {
+                    if let Some(why) = v["skipped"].as_str() {
+                        symbols::log_skip_once(&r3, why);
+                    }
+                }
+                Err(e) => eprintln!(
+                    "{{\"event\":\"symbols_reindex_failed\",\"repo\":\"{r3}\",\"error\":{}}}",
+                    json!(e)
+                ),
+            });
+        }
+    }
+
+    /// Indexes `after` on `branch` right away (not through the queue), diffing from `before`
+    /// unless a newer indexed commit is recorded; `before` None walks the full tree. Returns the
+    /// number of files processed.
+    pub fn index_push(&self, repo: &str, branch: &str, before: Option<&str>, after: &str) -> usize {
+        let mut job = Job::new(JobKind::Push, repo, branch, after);
+        job.before = before.map(String::from);
+        job.full = before.is_none();
+        self.index_job(&job).unwrap_or_else(|e| {
+            eprintln!(
+                "{}",
+                json!({"event": "ingest_failed", "repo": repo, "branch": branch, "error": e})
+            );
+            self.clear_query_cache();
+            0
+        })
+    }
+
+    /// The commit `branch` of `repo` was last fully indexed at.
+    pub fn indexed_sha(&self, repo: &str, branch: &str) -> Option<String> {
+        self.heads
+            .lock()
+            .unwrap()
+            .get(&(repo.to_string(), branch.to_string()))
+            .cloned()
+    }
+
+    fn set_indexed_sha(&self, repo: &str, branch: &str, sha: &str) {
+        if let Some(s) = &self.store {
+            s.set_indexed_sha(repo, branch, sha);
+        }
+        self.repos_cache.mark_stale();
+        self.heads
+            .lock()
+            .unwrap()
+            .insert((repo.into(), branch.into()), sha.into());
+    }
+
+    /// One ingest: resolve `after`, diff from the recorded indexed commit (else the job's
+    /// `before`, else the full tree), stream blobs `BLOB_WINDOW` files at a time through core's
+    /// pipelined ingest (chunk, embed, write), and record `after` as indexed once every file is in. Errors
+    /// (unknown commit, git failure) leave the recorded commit alone, so reconcile retries.
+    pub fn index_job(&self, job: &Job) -> Result<usize, String> {
+        let (repo, branch) = (job.repo.as_str(), job.branch.as_str());
+        if !self.repo_allowed(repo) {
+            eprintln!(
+                "{}",
+                json!({"event": "skipped", "repo": repo, "reason": "not enabled (MUNINN_INDEX_ONLY or POST /repos)"})
+            );
+            return Ok(0);
+        }
+        let dir = self.repo_dir(repo);
+        let after = resolve_commit(&dir, &job.after)
+            .ok_or_else(|| format!("{} is not a commit in {repo}", job.after))?;
+        if self.indexes.default_branch(repo) != head_branch(&dir) {
+            self.note_default_branch(repo);
+            let names = self.indexes.names();
+            self.share_default_branches(&names);
+        }
+        let recorded = self.indexed_sha(repo, branch);
+        if !job.full && recorded.as_deref() == Some(after.as_str()) {
+            return Ok(0);
+        }
+        let base = if job.full {
+            None
+        } else {
+            recorded
+                .filter(|s| resolve_commit(&dir, s).is_some())
+                .or_else(|| {
+                    job.before
+                        .clone()
+                        .filter(|s| resolve_commit(&dir, s).is_some())
+                })
+        };
+        let (mut deletes, upserts) = plan_changes(&dir, base.as_deref(), &after)
+            .ok_or_else(|| format!("git could not list the changes of {repo} at {after}"))?;
+        if base.is_none()
+            && let Some(s) = &self.store
+        {
+            // A full walk also drops what the tree no longer has (a lost delete, a new ignore).
+            let keep: HashSet<&str> = upserts.iter().map(String::as_str).collect();
+            deletes.extend(
+                s.branch_paths(repo, branch)
+                    .into_iter()
+                    .filter(|p| !keep.contains(p.as_str())),
+            );
+        }
+        let n = deletes.len() + upserts.len();
+        let progress = Arc::new(Progress::new(repo, branch, job.kind, n as u64));
+        self.running.lock().unwrap().push(progress.clone());
+        let guard = RunningGuard {
+            list: &self.running,
+            p: progress.clone(),
+        };
+        let ix = self.indexes.get_or_create(repo);
+        // Deletes first, then the upserts' blobs read BLOB_WINDOW files at a time; chunking,
+        // embedding and Postgres writes run pipelined (muninn_core::ingest), and the index lock is
+        // only held for the in-memory steps, so searches and live edits interleave with ingest.
+        let read_failed: Mutex<bool> = Mutex::new(false);
+        let changes = BlobStream {
+            dir: &dir,
+            commit: &after,
+            deletes: deletes.into_iter(),
+            upserts: &upserts,
+            next: 0,
+            window: Vec::new().into_iter(),
+            failed: &read_failed,
+        };
+        let emb = self.emb.as_deref().map(|inner| MeteredEmbedder {
+            app: self,
+            inner,
+            repo,
+        });
+        let tick = |k: u64| {
+            progress.done.fetch_add(k, Ordering::Relaxed);
+        };
+        muninn_core::ingest::ingest(
+            &ix,
+            branch,
+            emb.as_ref().map(|e| e as &dyn Embedder),
+            changes,
+            &tick,
+        );
         ix.lock().unwrap().finish_memory();
         if let Some(s) = &self.store {
             s.gc(repo);
         }
-        *self.active.lock().unwrap() = None;
+        if *read_failed.lock().unwrap() {
+            // The files read before the failure stay indexed; the commit is not recorded, so the
+            // next push or reconcile diffs from the last complete one again.
+            drop(guard);
+            self.clear_query_cache();
+            return Err(format!("git cat-file failed in {repo} at {after}"));
+        }
+        self.set_indexed_sha(repo, branch, &after);
+        let elapsed = now_ms().saturating_sub(progress.started_ms).max(1);
+        if n > 0 {
+            *self.last_rate.lock().unwrap() = n as f64 * 60_000.0 / elapsed as f64;
+        }
+        self.metrics.inc("muninn_ingest_files_total", &[], n as f64);
+        drop(guard);
         self.clear_query_cache();
         release_free_memory();
-        n
-    }
-
-    /// Embeds the texts of all `pending` files in one call (outside the index lock), then commits
-    /// each file under its own lock and counts it done.
-    fn embed_commit(
-        &self,
-        ix: &Mutex<Index>,
-        pending: &mut Vec<(muninn_core::Prepared, Vec<String>)>,
-    ) {
-        if pending.is_empty() {
-            return;
-        }
-        let counts: Vec<usize> = pending.iter().map(|(_, t)| t.len()).collect();
-        let all: Vec<String> = pending
-            .iter_mut()
-            .flat_map(|(_, t)| std::mem::take(t))
-            .collect();
-        let mut vecs = self.emb.as_deref().map(|e| {
-            if all.is_empty() {
-                Vec::new()
-            } else {
-                e.embed(&all)
-            }
-            .into_iter()
-        });
-        for ((p, _), n) in pending.drain(..).zip(counts) {
-            let v = vecs.as_mut().map(|it| it.by_ref().take(n).collect());
-            ix.lock().unwrap().commit(p, v);
-            self.files_done.fetch_add(1, Ordering::Relaxed);
-        }
+        Ok(n)
     }
 
     /// Applies a working-tree snapshot to the repo's live overlay. `files` maps path -> text, or null
@@ -631,7 +1142,7 @@ impl App {
         files: Vec<(String, Option<String>)>,
         full: bool,
     ) -> (usize, usize, usize) {
-        let Some(ix) = self.indexes.lock().unwrap().get(repo).cloned() else {
+        let Some(ix) = self.indexes.get(repo) else {
             return (0, 0, 0);
         };
         let (mut up, mut del, mut rev) = (0, 0, 0);
@@ -642,9 +1153,11 @@ impl App {
                     let mut i = ix.lock().unwrap();
                     if i.base_has(&path, None) {
                         i.live_delete(&path);
+                        self.set_live_text(repo, &path, Some(None));
                         del += 1;
                     } else {
                         i.live_revert(&path);
+                        self.set_live_text(repo, &path, None);
                     }
                 }
                 Some(text) => {
@@ -653,13 +1166,19 @@ impl App {
                         let mut i = ix.lock().unwrap();
                         if i.base_has(&path, Some(&sha)) {
                             i.live_revert(&path);
+                            self.set_live_text(repo, &path, None);
                             rev += 1;
                             continue;
                         }
                         i.prepare(muninn_core::LIVE, &path, &text)
                     };
+                    self.set_live_text(repo, &path, Some(Some(&text)));
                     if let Some(p) = prepared {
-                        let vecs = self.emb.as_deref().map(|e| e.embed(&p.texts()));
+                        let texts = p.texts();
+                        let vecs = self.emb.as_deref().map(|e| e.embed(&texts));
+                        if let Some(v) = &vecs {
+                            self.note_embed_failures(Some(repo), "live", texts.len(), v);
+                        }
                         ix.lock().unwrap().commit(p, vecs);
                         up += 1;
                     }
@@ -671,6 +1190,7 @@ impl App {
             for (path, _) in i.live_paths() {
                 if !sent.contains(&path) {
                     i.live_revert(&path);
+                    self.set_live_text(repo, &path, None);
                     rev += 1;
                 }
             }
@@ -678,9 +1198,60 @@ impl App {
         self.clear_query_cache();
         (up, del, rev)
     }
+
+    /// Records (Some) or forgets (None) the working-tree text of `repo:path`; Some(None) marks
+    /// it deleted in the working tree. Unchanged texts are not rewritten to the store.
+    fn set_live_text(&self, repo: &str, path: &str, v: Option<Option<&str>>) {
+        self.load_live_texts(repo);
+        let key = (repo.to_string(), path.to_string());
+        let mut m = self.live_texts.lock().unwrap();
+        let changed = match &v {
+            None => m.contains_key(&key),
+            Some(t) => m.get(&key).map(|o| o.as_deref()) != Some(*t),
+        };
+        match v {
+            None => {
+                m.remove(&key);
+            }
+            Some(t) => {
+                m.insert(key, t.map(String::from));
+            }
+        }
+        drop(m);
+        if changed && let Some(s) = &self.store {
+            match v {
+                None => s.del_live_text(repo, path),
+                Some(t) => s.put_live_text(repo, path, t),
+            }
+        }
+    }
+
+    /// The working-tree text of `repo:path` from the live overlay: Some(Some) edited,
+    /// Some(None) deleted in the working tree, None not in the overlay.
+    pub fn live_text(&self, repo: &str, path: &str) -> Option<Option<String>> {
+        self.load_live_texts(repo);
+        self.live_texts
+            .lock()
+            .unwrap()
+            .get(&(repo.to_string(), path.to_string()))
+            .cloned()
+    }
+
+    /// Once per repo and process: the stored live texts into memory, which is authoritative
+    /// from then on.
+    fn load_live_texts(&self, repo: &str) {
+        let Some(s) = &self.store else { return };
+        if !self.live_loaded.lock().unwrap().insert(repo.to_string()) {
+            return;
+        }
+        let rows = s.live_texts(repo);
+        let mut m = self.live_texts.lock().unwrap();
+        for (path, text) in rows {
+            m.entry((repo.to_string(), path)).or_insert(text);
+        }
+    }
 }
 
-/// MUNINN_INDEX_ONLY (comma-separated repo names) limits indexing to those repos; unset = all enrolled.
 /// Returns free heap pages to the kernel. glibc keeps memory freed after a repo load or an ingest
 /// (Postgres result rows, chunk text, embedding batches) resident until a trim; that was about
 /// 80 MB after startup alone with 20 repos.
@@ -722,10 +1293,14 @@ struct LiveReq {
     full: bool,
 }
 
-/// POST /live: working-tree snapshot from muninn-watch (see App::live_update).
+/// POST /live: working-tree snapshot from muninn-watch (see App::live_update). Its embeddings
+/// run on the ingest lane: in the default fill lane they waited behind the embedding backfill for
+/// up to the gate's 600 s.
 async fn live(State(app): State<Arc<App>>, Json(r): Json<LiveReq>) -> Json<Value> {
     let res = tokio::task::spawn_blocking(move || {
-        app.live_update(&r.repo, r.files.into_iter().collect(), r.full)
+        muninn_core::with_lane(muninn_core::Lane::Ingest, || {
+            app.live_update(&r.repo, r.files.into_iter().collect(), r.full)
+        })
     })
     .await;
     match res {
@@ -734,15 +1309,14 @@ async fn live(State(app): State<Arc<App>>, Json(r): Json<LiveReq>) -> Json<Value
     }
 }
 
+/// POST /webhook/push: checks the signature and the allowlist, queues the push and answers
+/// 202 {"queued": true, "position": N} without waiting for the ingest.
 async fn webhook(
     State(app): State<Arc<App>>,
     h: HeaderMap,
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
-    let t0 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
+    let t0 = now_ms();
     // Fail closed: the route skips the bearer, so the HMAC is its only authentication.
     let Some(sec) = app.secret.as_deref().filter(|s| !s.is_empty()) else {
         return (
@@ -786,51 +1360,40 @@ async fn webhook(
             Json(json!({"error": "bad repository.name, ref, before or after"})),
         );
     }
-    let (repo, a2) = (repo.to_string(), app.clone());
-    let after = after.to_string();
-    let Ok(permit) = app.gate.clone().acquire_owned().await else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "closed"})),
+    if !app.repo_allowed(repo) {
+        app.metrics
+            .inc("muninn_pushes_total", &[("result", "rejected")], 1.0);
+        eprintln!(
+            "{}",
+            json!({"event": "skipped", "repo": repo, "reason": "not enabled (MUNINN_INDEX_ONLY or POST /repos)"})
         );
-    };
-    let n = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let n = muninn_core::with_lane(muninn_core::Lane::Ingest, || {
-            a2.index_push(&repo, &branch, before.as_deref(), &after)
-        });
-        let done = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        a2.lag_ms.store(done - t0, Ordering::Relaxed);
-        a2.pushes.fetch_add(1, Ordering::Relaxed);
-        if (branch == "main" || branch == "master")
-            && std::env::var("MUNINN_SCIP").as_deref() != Ok("0")
-        {
-            let (a3, r3, b3) = (a2.clone(), repo.clone(), branch.clone());
-            std::thread::spawn(move || match symbols::index_repo(&a3, &r3, &b3) {
-                Ok(v) => {
-                    if let Some(why) = v["skipped"].as_str() {
-                        symbols::log_skip_once(&r3, why);
-                    }
-                }
-                Err(e) => eprintln!(
-                    "{{\"event\":\"symbols_reindex_failed\",\"repo\":\"{r3}\",\"error\":{}}}",
-                    json!(e)
-                ),
-            });
-        }
-        n
-    })
-    .await
-    .unwrap_or(0);
-    (StatusCode::OK, Json(json!({"changes": n})))
+        return (
+            StatusCode::OK,
+            Json(json!({"queued": false, "reason": "repo is not enabled"})),
+        );
+    }
+    // Answer at once: the hook's curl gives up after 5 s, and a handler that waited for the
+    // ingest lost the push when it did. The queue folds pushes to the same branch together.
+    let mut job = Job::new(JobKind::Push, repo, &branch, after);
+    job.full = before.is_none();
+    job.before = before;
+    job.queued_ms = t0;
+    let (position, coalesced) = app.enqueue(job);
+    app.metrics.inc(
+        "muninn_pushes_total",
+        &[("result", if coalesced { "coalesced" } else { "queued" })],
+        1.0,
+    );
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"queued": true, "position": position, "coalesced": coalesced})),
+    )
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Q {
     q: String,
+    /// One repo, a comma list, or none (every repo).
     repo: Option<String>,
     branch: Option<String>,
     mode: Option<Mode>,
@@ -844,6 +1407,93 @@ struct Q {
     /// Query expansion: `none`, `heuristic` (default, or `MUNINN_EXPAND`), `llm`, `both`.
     /// Expansion terms go to BM25 only; an LLM HyDE line is added to the embedded text.
     expand: Option<String>,
+    /// Comma-separated path globs; hits whose path matches any are dropped.
+    exclude: Option<String>,
+    /// Who asked (`X-Muninn-Client`, else the User-Agent), for the search log line.
+    #[serde(skip)]
+    client: Option<String>,
+}
+
+/// A comma-separated list (repo names, globs), trimmed, empty items dropped.
+fn repo_list(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn env_usize(k: &str, default: usize) -> usize {
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+/// Paths demoted by default: tests, fixtures, vendored and generated code.
+const DEMOTE_DEFAULT: &str = "**/test/**,**/tests/**,**/__tests__/**,**/testdata/**,**/fixtures/**,\
+*_test.*,*.test.*,*.spec.*,test_*.py,*Tests.swift,**/vendor/**,**/third_party/**,**/node_modules/**,\
+*.min.js,*.generated.*,*.pb.go,*_pb2.py,**/generated/**";
+
+/// Query words that switch the demotion off: the caller is looking for exactly those files.
+const DEMOTE_OFF_WORDS: &[&str] = &[
+    "test",
+    "tests",
+    "testing",
+    "spec",
+    "fixture",
+    "fixtures",
+    "vendor",
+    "vendored",
+    "generated",
+    "mock",
+    "mocks",
+];
+
+/// A small score factor for test, vendor and generated paths (`MUNINN_DEMOTE_PATHS`, comma
+/// globs; `MUNINN_DEMOTE_FACTOR`, default 0.85, 1 turns it off), so with equal evidence the
+/// implementation ranks above its tests. Off for a query that mentions tests, vendor code etc.
+struct Demote {
+    factor: f64,
+    globs: &'static [String],
+}
+
+impl Demote {
+    fn for_query(q: &str) -> Self {
+        static G: std::sync::OnceLock<(f64, Vec<String>)> = std::sync::OnceLock::new();
+        let (f, globs) = G.get_or_init(|| {
+            let f = std::env::var("MUNINN_DEMOTE_FACTOR")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|f| (0.0..=1.0).contains(f))
+                .unwrap_or(0.85);
+            let g = std::env::var("MUNINN_DEMOTE_PATHS").unwrap_or_else(|_| DEMOTE_DEFAULT.into());
+            (f, repo_list(&g))
+        });
+        let off = muninn_core::rank::tokenize(q)
+            .iter()
+            .any(|w| DEMOTE_OFF_WORDS.contains(&w.as_str()));
+        Self {
+            factor: if off { 1.0 } else { *f },
+            globs,
+        }
+    }
+
+    fn demoted(&self, path: &str) -> bool {
+        self.factor < 1.0 && self.globs.iter().any(|g| glob_match(g, path))
+    }
+
+    /// The score of a hit at `path`: lowered by the factor (a negative score moves away from
+    /// zero by the same share).
+    fn score(&self, path: &str, s: f64) -> f64 {
+        if !self.demoted(path) {
+            s
+        } else if s >= 0.0 {
+            s * self.factor
+        } else {
+            s * (2.0 - self.factor)
+        }
+    }
 }
 
 /// The LLM expander, built once from the environment on first use (`MUNINN_CHAT_URL`,
@@ -906,14 +1556,125 @@ fn expand_query(
     (e, lexical, dense)
 }
 
-async fn search(State(app): State<Arc<App>>, Query(q): Query<Q>) -> Json<Value> {
+/// The caller's `X-Request-Id` when it is short and plain, else a fresh id.
+fn request_id(app: &App, h: &HeaderMap) -> String {
+    h.get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| {
+            (1..=64).contains(&v.len())
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+        })
+        .map(String::from)
+        .unwrap_or_else(|| app.next_request_id())
+}
+
+impl App {
+    /// A process-unique request id: start time and a sequence number, in hex.
+    pub fn next_request_id(&self) -> String {
+        let n = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        format!("{:x}-{n:x}", now_ms())
+    }
+
+    /// The repos a search over `names` (None: every known repo) covers. All of them when the
+    /// index cache has no budget or all are resident. Otherwise the resident ones plus at most
+    /// `MUNINN_UNSCOPED_LOADS` (default 6) that are not: first those named by the global dense
+    /// list (nearest first), then those with a chunk symbol equal to a query word (a cheap
+    /// Postgres prefilter), so an unscoped query does not load every repo into a cache that
+    /// cannot hold them. Returns the indexes and, when repos were skipped, what was routed.
+    fn unscoped_indexes(
+        &self,
+        names: Option<&[String]>,
+        rows: &[muninn_core::index::DenseRow],
+        lexical_q: &str,
+        mode: Mode,
+    ) -> (Vec<(String, muninn_core::cache::SharedIndex)>, Value) {
+        let known = self.indexes.names();
+        let mut cands: Vec<String> = match names {
+            Some(n) => n.iter().filter(|r| known.contains(r)).cloned().collect(),
+            None => known,
+        };
+        cands.sort();
+        cands.dedup();
+        let missing: Vec<String> = cands
+            .iter()
+            .filter(|r| !self.indexes.is_resident(r))
+            .cloned()
+            .collect();
+        if self.indexes.budget() == 0 || missing.is_empty() {
+            return (self.indexes.select_names(cands), Value::Null);
+        }
+        let cap = env_usize("MUNINN_UNSCOPED_LOADS", 6);
+        let mut picks: Vec<String> = Vec::new();
+        for (r, _, _) in rows {
+            if picks.len() >= cap {
+                break;
+            }
+            if missing.contains(r) && !picks.contains(r) {
+                picks.push(r.clone());
+            }
+        }
+        let mut by_symbol = Vec::new();
+        if mode != Mode::Semantic
+            && picks.len() < cap
+            && let Some(s) = &self.store
+        {
+            let rest: Vec<String> = missing
+                .iter()
+                .filter(|r| !picks.contains(r))
+                .cloned()
+                .collect();
+            let words = symbol_words(lexical_q);
+            by_symbol = s.symbol_repos(&rest, &words, (cap - picks.len()) as i64);
+            picks.extend(by_symbol.iter().cloned());
+        }
+        let skipped = missing.len() - picks.len();
+        let chosen: Vec<String> = cands
+            .iter()
+            .filter(|r| self.indexes.is_resident(r) || picks.contains(r))
+            .cloned()
+            .collect();
+        let info = json!({"candidates": cands.len(), "searched": chosen.len(),
+            "skipped": skipped, "loaded": picks, "by_symbol": by_symbol});
+        (self.indexes.select_names(chosen), info)
+    }
+}
+
+/// Lower-case words of a query that could be a symbol name (3+ characters): each word as
+/// typed and its BM25 terms (`parse_config`, `parseconfig`, `parse`, `config`), at most 32.
+fn symbol_words(q: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in q
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+    {
+        let lw = w.to_lowercase();
+        for t in std::iter::once(lw).chain(muninn_core::rank::tokenize(w)) {
+            if t.chars().count() >= 3 && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    out.truncate(32);
+    out
+}
+
+async fn search(State(app): State<Arc<App>>, h: HeaderMap, Query(mut q): Query<Q>) -> Json<Value> {
+    let rid = request_id(&app, &h);
+    q.client = ["x-muninn-client", "user-agent"].iter().find_map(|k| {
+        h.get(*k)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().chars().take(120).collect::<String>())
+            .filter(|v| !v.is_empty())
+    });
+    let r2 = rid.clone();
     let h = tokio::task::spawn_blocking(move || {
-        muninn_core::with_lane(muninn_core::Lane::Query, || search_blocking(&app, q))
+        muninn_core::with_lane(muninn_core::Lane::Query, || search_blocking_id(&app, q, r2))
     });
     match tokio::time::timeout(std::time::Duration::from_secs(15), h).await {
         Ok(Ok(j)) => j,
-        Ok(Err(_)) => Json(json!({"hits": [], "error": "search failed"})),
-        Err(_) => Json(json!({"hits": [], "error": "timeout"})),
+        Ok(Err(_)) => Json(json!({"hits": [], "error": "search failed", "request_id": rid})),
+        Err(_) => Json(json!({"hits": [], "error": "timeout", "request_id": rid})),
     }
 }
 
@@ -987,9 +1748,31 @@ fn ms_since(t: Instant) -> f64 {
     (t.elapsed().as_secs_f64() * 1e5).round() / 100.0
 }
 
-/// One JSON line per search on stderr (the daemon's event log): what agents ask and how long
-/// it took. `v` is the /search response.
-fn log_search(q: &Q, mode: Mode, k: usize, v: &Value) {
+/// One JSON line per search on stderr (the daemon's event log): what agents ask, the request
+/// id, and how long each stage took. `v` is the /search response. Also feeds /metrics.
+fn log_search(app: &App, q: &Q, mode: Mode, k: usize, v: &Value, rid: &str) {
+    let mode_s = format!("{mode:?}").to_lowercase();
+    let t = &v["timings_ms"];
+    let cached = t["cached"].as_bool().unwrap_or(false);
+    let secs = |f: &str| t[f].as_f64().unwrap_or(0.0) / 1000.0;
+    app.metrics.inc(
+        "muninn_search_total",
+        &[
+            ("mode", &mode_s),
+            ("cached", if cached { "true" } else { "false" }),
+        ],
+        1.0,
+    );
+    app.metrics
+        .observe("muninn_search_seconds", &[("mode", &mode_s)], secs("total"));
+    if !cached && secs("embed") > 0.0 {
+        app.metrics
+            .observe("muninn_embed_seconds", &[("lane", "query")], secs("embed"));
+    }
+    if !cached && secs("rerank") > 0.0 {
+        app.metrics
+            .observe("muninn_rerank_seconds", &[], secs("rerank"));
+    }
     let hits = v["hits"].as_array().map(Vec::len).unwrap_or(0);
     let top = v["hits"].get(0).map(|h| {
         let base = format!(
@@ -1006,14 +1789,18 @@ fn log_search(q: &Q, mode: Mode, k: usize, v: &Value) {
         "{}",
         json!({
             "event": "search",
+            "id": rid,
             "q": q.q.chars().take(200).collect::<String>(),
             "repo": q.repo,
+            "client": q.client,
             "mode": mode,
             "k": k,
             "ms": v["timings_ms"]["total"],
             "hits": hits,
             "top": top,
             "cached": v["timings_ms"]["cached"],
+            "routing": v.get("routing"),
+            "timings": v["timings_ms"],
         })
     );
 }
@@ -1026,7 +1813,13 @@ fn log_search(q: &Q, mode: Mode, k: usize, v: &Value) {
 /// 0.03 recall@10 on real queries) hits per file ahead of the rest, when there are more than k. The response carries `timings_ms`:
 /// `embed`, `rerank`, `total`, and `lexical`/`dense`/`fuse`/`texts` as the slowest repo's
 /// stage time (repos run in parallel; merge and diversify count as `fuse`), plus `cached`.
+#[cfg(test)]
 fn search_blocking(app: &App, q: Q) -> Json<Value> {
+    search_blocking_id(app, q, app.next_request_id())
+}
+
+/// `search_blocking` under a given request id (logged, and returned as `request_id`).
+fn search_blocking_id(app: &App, q: Q, rid: String) -> Json<Value> {
     let t_total = Instant::now();
     let mode = q.mode.unwrap_or(Mode::Hybrid);
     let k = q.k.unwrap_or(10);
@@ -1041,7 +1834,8 @@ fn search_blocking(app: &App, q: Q) -> Json<Value> {
         q.path,
         q.kind,
         context,
-        format!("{xmode:?}")
+        format!("{xmode:?}"),
+        q.exclude
     ])
     .to_string();
     let cached = {
@@ -1052,28 +1846,24 @@ fn search_blocking(app: &App, q: Q) -> Json<Value> {
         Ok(mut v) => {
             v["timings_ms"] = json!({"expand": 0.0, "embed": 0.0, "lexical": 0.0, "dense": 0.0,
                 "fuse": 0.0, "rerank": 0.0, "texts": 0.0, "total": ms_since(t_total), "cached": true});
-            log_search(&q, mode, k, &v);
+            v["request_id"] = json!(rid);
+            log_search(app, &q, mode, k, &v, &rid);
             return Json(v);
         }
         Err(g) => g,
     };
-    let filtered = q.path.is_some() || q.kind.is_some();
+    let filtered = q.path.is_some() || q.kind.is_some() || q.exclude.is_some();
     let fetch = if filtered {
         (k.max(20) * 4).min(200)
     } else {
         k.max(20)
     };
-    let mut ix: Vec<(String, Arc<Mutex<Index>>)> = app
-        .indexes
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(n, _)| q.repo.as_ref().is_none_or(|r| r == *n))
-        .map(|(n, i)| (n.clone(), i.clone()))
-        .collect();
-    // Each repo's n-th lexical hit has the same RRF score; the stable sort below keeps repo-name
-    // order for those ties instead of HashMap order, which changed on every restart.
-    ix.sort_by(|a, b| a.0.cmp(&b.0));
+    // None: every repo; a comma list with one name is a scoped search.
+    let names: Option<Vec<String>> = q.repo.as_deref().map(repo_list).filter(|v| !v.is_empty());
+    let scoped: Option<String> = names
+        .as_ref()
+        .filter(|v| v.len() == 1)
+        .map(|v| v[0].clone());
     let t = Instant::now();
     let (expansion, lexical_q, dense_q) = expand_query(&q.q, xmode, mode);
     let rerank_q = match xmode {
@@ -1091,70 +1881,100 @@ fn search_blocking(app: &App, q: Q) -> Json<Value> {
         ),
     };
     let embed_ms = ms_since(t);
-    // Expansion terms reach BM25 only; the reranker below judges against the original query.
-    let one = |i: &Mutex<Index>| {
-        muninn_core::index::search_shared(
-            i,
-            &lexical_q,
-            q.branch.as_deref(),
-            mode,
-            fetch,
-            qv.as_deref(),
-        )
-    };
-    // Repos run in parallel; results are collected in repo-name order.
-    let results: Vec<(String, Option<muninn_core::index::RepoHits>)> = if ix.len() == 1 {
-        ix.iter().map(|(n, i)| (n.clone(), one(i).ok())).collect()
-    } else {
-        std::thread::scope(|s| {
-            let hs: Vec<_> = ix
-                .iter()
-                .map(|(n, i)| (n.clone(), s.spawn(move || one(i))))
-                .collect();
-            hs.into_iter()
-                .map(|(n, h)| (n, h.join().ok().and_then(|r| r.ok())))
-                .collect()
-        })
-    };
-    let t_merge = Instant::now();
     let mut hits = Vec::new();
     // Poisoned lock (panicked ingest) or a panicked search thread.
     let mut busy = Vec::new();
     let mut agreed: Vec<(String, String, usize)> = Vec::new();
     let mut st = muninn_core::index::Timings::default();
-    for (name, r) in results {
-        let Some(r) = r else {
-            busy.push(name);
-            continue;
+    let mut routing = Value::Null;
+    let t_merge;
+    if let Some(repo) = &scoped {
+        // One repo: its own fused ranking (unchanged by the global path below).
+        let ix: Vec<(String, Arc<Mutex<Index>>)> = app.indexes.select(Some(repo));
+        let results: Vec<(String, Option<muninn_core::index::RepoHits>)> = ix
+            .iter()
+            .map(|(n, i)| {
+                let r = muninn_core::index::search_shared(
+                    i,
+                    &lexical_q,
+                    q.branch.as_deref(),
+                    mode,
+                    fetch,
+                    qv.as_deref(),
+                );
+                (n.clone(), r.ok())
+            })
+            .collect();
+        t_merge = Instant::now();
+        for (name, r) in results {
+            let Some(r) = r else {
+                busy.push(name);
+                continue;
+            };
+            st = r.timings;
+            if r.top_agree
+                && let Some(h) = r.hits.first()
+            {
+                agreed.push((h.repo.clone(), h.path.clone(), h.start_line));
+            }
+            hits.extend(r.hits);
+        }
+    } else {
+        // Several repos: one global dense list (cosine distances compare across repos), BM25
+        // with the corpus-wide IDF, fused once; see `muninn_core::index::search_global`.
+        let t = Instant::now();
+        let rows: Vec<muninn_core::index::DenseRow> = match (&qv, app.store.as_deref()) {
+            (Some(v), Some(s)) if mode != Mode::Lexical => s.nearest(v),
+            _ => vec![],
         };
-        st.lexical = st.lexical.max(r.timings.lexical);
-        st.dense = st.dense.max(r.timings.dense);
-        st.fuse = st.fuse.max(r.timings.fuse);
-        st.texts = st.texts.max(r.timings.texts);
-        if r.top_agree
-            && let Some(h) = r.hits.first()
+        let dense_ms = ms_since(t);
+        let (ix, r) = app.unscoped_indexes(names.as_deref(), &rows, &lexical_q, mode);
+        routing = r;
+        let g = muninn_core::index::search_global(
+            &ix,
+            &lexical_q,
+            q.branch.as_deref(),
+            mode,
+            fetch,
+            qv.as_deref(),
+            &rows,
+        );
+        t_merge = Instant::now();
+        st = g.timings;
+        st.dense += dense_ms;
+        busy = g.busy;
+        if g.top_agree
+            && let Some(h) = g.hits.first()
         {
             agreed.push((h.repo.clone(), h.path.clone(), h.start_line));
         }
-        hits.extend(r.hits);
+        hits = g.hits;
     }
     if filtered {
+        let excl: Vec<String> = q.exclude.as_deref().map(repo_list).unwrap_or_default();
         hits.retain(|h| {
             q.path.as_deref().is_none_or(|p| glob_match(p, &h.path))
                 && q.kind.as_deref().is_none_or(|kd| h.kind == kd)
+                && !excl.iter().any(|x| glob_match(x, &h.path))
         });
+    }
+    let demote = Demote::for_query(&q.q);
+    for h in hits.iter_mut() {
+        h.score = demote.score(&h.path, h.score);
     }
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut merge_ms = ms_since(t_merge);
     let mut rerank_ms = 0.0;
     if let (Some(r), true) = (app.rr.as_deref(), mode != Mode::Lexical) {
         // Rerank a window wider than k, so the reranker can promote a hit that fusion ranked
-        // low, instead of only reordering the top 10.
-        let rn = std::env::var("MUNINN_RERANK_N")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(20)
-            .max(k);
+        // low, instead of only reordering the top 10. Several repos get a wider window
+        // (MUNINN_RERANK_N_UNSCOPED): their candidates come from more places.
+        let rn = if scoped.is_some() {
+            env_usize("MUNINN_RERANK_N", 20)
+        } else {
+            env_usize("MUNINN_RERANK_N_UNSCOPED", 40)
+        }
+        .max(k);
         hits.truncate(rn);
         if should_rerank(&hits, &agreed) {
             let t = Instant::now();
@@ -1162,7 +1982,7 @@ fn search_blocking(app: &App, q: Q) -> Json<Value> {
             let rs = r.rerank(&rerank_q, &docs);
             if rs.iter().any(|s| *s > f32::MIN) {
                 for (h, s) in hits.iter_mut().zip(rs) {
-                    h.score = s as f64;
+                    h.score = demote.score(&h.path, s as f64);
                 }
                 hits.sort_by(|a, b| b.score.total_cmp(&a.score));
             }
@@ -1208,10 +2028,14 @@ fn search_blocking(app: &App, q: Q) -> Json<Value> {
             "cached": false,
         },
     });
+    if !routing.is_null() {
+        v["routing"] = routing;
+    }
     v["timings_ms"]["total"] = json!(ms_since(t_total));
-    log_search(&q, mode, k, &v);
+    v["request_id"] = json!(rid);
+    log_search(app, &q, mode, k, &v, &rid);
     // Results change file by file during an ingest; only cache when no repo is being indexed.
-    let ingesting = app.active.lock().map(|a| a.is_some()).unwrap_or(true);
+    let ingesting = app.ingesting();
     if busy.is_empty() && !ingesting {
         app.qcache
             .lock()
@@ -1264,8 +2088,31 @@ fn expand_snippets(app: &App, hits: &mut [muninn_core::Hit], ctx: usize) -> Vec<
 #[derive(Deserialize)]
 struct GQ {
     scope: Option<String>,
+    /// Same as `scope` (the name indexweb's UI sends).
+    repo: Option<String>,
+    /// Keep only nodes whose path (or chunk symbol) contains this, case-insensitive.
+    name: Option<String>,
     limit: Option<usize>,
     k: Option<i64>,
+}
+
+/// Seconds a computed `graph_version` is reused (it sums over every file row).
+const GRAPH_VERSION_TTL: Duration = Duration::from_secs(60);
+/// Graph bodies kept (per scope, name, limit, k).
+const GRAPH_CACHE: usize = 32;
+
+impl App {
+    /// `PgStore::graph_version`, reused for `GRAPH_VERSION_TTL`.
+    fn graph_version(&self, store: &PgStore) -> String {
+        if let Some((t, v)) = &*self.graph_ver.lock().unwrap()
+            && t.elapsed() < GRAPH_VERSION_TTL
+        {
+            return v.clone();
+        }
+        let v = store.graph_version();
+        *self.graph_ver.lock().unwrap() = Some((Instant::now(), v.clone()));
+        v
+    }
 }
 
 async fn graph(
@@ -1274,16 +2121,27 @@ async fn graph(
     h: HeaderMap,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    let scope = q
+        .repo
+        .or(q.scope)
+        .filter(|s| !s.is_empty() && s != "*")
+        .unwrap_or_else(|| "all".into());
+    if scope != "all" && (!safe_ref(&scope) || scope.contains('/')) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "bad repo"}))).into_response();
+    }
     let Some(store) = app.store.clone() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "no store").into_response();
     };
-    let scope = q.scope.unwrap_or_else(|| "all".into());
-    let limit = q.limit.unwrap_or(20000).clamp(100, 100000);
+    let name = q
+        .name
+        .map(|n| n.trim().chars().take(100).collect::<String>())
+        .filter(|n| !n.is_empty());
+    let limit = q.limit.unwrap_or(8000).clamp(100, 50000);
     let k = q.k.unwrap_or(4).clamp(1, 16);
-    let key = format!("{scope}|{limit}|{k}");
+    let key = format!("{scope}|{}|{limit}|{k}", name.as_deref().unwrap_or(""));
     let a2 = app.clone();
     let r = tokio::task::spawn_blocking(move || {
-        let ver = store.graph_version();
+        let ver = a2.graph_version(&store);
         let etag = format!("\"{:x}\"", {
             use sha2::Digest;
             let d = Sha256::digest(format!("{key}|{ver}").as_bytes());
@@ -1294,12 +2152,30 @@ async fn graph(
         {
             return (etag, b.clone());
         }
-        let v = graph::build(&store, &scope, limit, k, &ver);
-        let b = Arc::new(serde_json::to_vec(&v).unwrap());
-        a2.graph_cache
+        // One build per key at a time: concurrent requests wait for it and reuse its body.
+        let building = a2
+            .graph_building
             .lock()
             .unwrap()
-            .insert(key, (etag.clone(), b.clone()));
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let _one = building.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((e, b)) = a2.graph_cache.lock().unwrap().get(&key)
+            && *e == etag
+        {
+            return (etag, b.clone());
+        }
+        let v = graph::build(&store, &scope, limit, k, &ver, name.as_deref());
+        let b = Arc::new(serde_json::to_vec(&v).unwrap());
+        {
+            let mut c = a2.graph_cache.lock().unwrap();
+            if c.len() >= GRAPH_CACHE && !c.contains_key(&key) {
+                c.clear();
+            }
+            c.insert(key.clone(), (etag.clone(), b.clone()));
+        }
+        a2.graph_building.lock().unwrap().remove(&key);
         (etag, b)
     });
     let Ok((etag, body)) = r.await else {
@@ -1314,22 +2190,6 @@ async fn graph(
         return (StatusCode::NOT_MODIFIED, [("etag", etag)]).into_response();
     }
     (hd, body.as_ref().clone()).into_response()
-}
-
-async fn repos(State(app): State<Arc<App>>) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    let Some(store) = app.store.clone() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "no store").into_response();
-    };
-    let Ok(mut list) = tokio::task::spawn_blocking(move || store.repo_stats()).await else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let loaded = app.indexes.lock().unwrap();
-    for r in list.iter_mut() {
-        let l = r["name"].as_str().is_some_and(|n| loaded.contains_key(n));
-        r["loaded"] = l.into();
-    }
-    Json(json!({ "repos": list })).into_response()
 }
 
 const MAX_VIEW: usize = 1024 * 1024;
@@ -1363,79 +2223,195 @@ pub fn safe_ref(s: &str) -> bool {
 #[derive(Deserialize)]
 struct FQ {
     repo: String,
-    branch: String,
+    /// A branch, `live` (the working-tree overlay) or omitted: the repo's default branch.
+    branch: Option<String>,
     path: String,
 }
 
+/// A /file answer: the text and the branch it was read from, or an HTTP status with a JSON
+/// error body (`error`, plus `branches` when the branch does not exist).
+type FileAnswer = Result<(String, Vec<u8>, Option<&'static str>), (StatusCode, Value)>;
+
+impl App {
+    /// The text of `repo:path` on `branch` (None: the repo's default branch, its mirror's
+    /// HEAD). `live` reads the working-tree text muninn-watch sent; a file the overlay does not
+    /// touch is the same as on the default branch, so that is served (with a note).
+    pub fn read_file(&self, repo: &str, branch: Option<&str>, path: &str) -> FileAnswer {
+        let nf = |msg: String| (StatusCode::NOT_FOUND, json!({"error": msg}));
+        let dir = self.repo_dir(repo);
+        if !dir.exists() {
+            return Err(nf(format!("repo {repo:?} is not hosted here")));
+        }
+        let mut note = None;
+        let branch = match branch {
+            Some(b) if b == muninn_core::LIVE => match self.live_text(repo, path) {
+                Some(Some(text)) => {
+                    return Ok((b.to_string(), text.into_bytes(), None));
+                }
+                Some(None) => {
+                    return Err(nf(format!(
+                        "{path} is deleted in the working tree (live overlay); read it from a branch"
+                    )));
+                }
+                None => {
+                    note = Some("not changed in the working tree: served from the default branch");
+                    self.default_branch(repo)
+                }
+            },
+            Some(b) => b.to_string(),
+            None => self.default_branch(repo),
+        };
+        match git(&dir, &["cat-file", "blob", &format!("{branch}:{path}")]) {
+            Some(b) => Ok((branch, b, note)),
+            None if resolve_commit(&dir, &format!("refs/heads/{branch}")).is_none() => {
+                let mut branches: Vec<String> = mirror_heads(&dir).into_keys().collect();
+                branches.sort();
+                Err((
+                    StatusCode::NOT_FOUND,
+                    json!({"error": format!("no branch {branch:?} in {repo}"),
+                           "default_branch": self.default_branch(repo), "branches": branches}),
+                ))
+            }
+            None => Err(nf(format!("{path} not found on {repo}@{branch}"))),
+        }
+    }
+}
+
+/// GET /file?repo=&path=&branch=: the file's text (text/plain, `x-muninn-branch` names the
+/// branch read). Errors carry a JSON body.
 async fn file(State(app): State<Arc<App>>, Query(q): Query<FQ>) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if ![&q.repo, &q.branch, &q.path].iter().all(|s| safe_ref(s)) || q.repo.contains('/') {
-        return (StatusCode::BAD_REQUEST, "bad repo, branch or path").into_response();
-    }
-    let dir = app.repos_dir.join(format!("{}.git", q.repo));
-    let r = tokio::task::spawn_blocking(move || {
-        if !dir.exists() {
-            return None;
-        }
-        git(
-            &dir,
-            &["cat-file", "blob", &format!("{}:{}", q.branch, q.path)],
+    let branch = q.branch.filter(|b| !b.is_empty());
+    if ![Some(&q.repo), branch.as_ref(), Some(&q.path)]
+        .into_iter()
+        .flatten()
+        .all(|s| safe_ref(s))
+        || q.repo.contains('/')
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "bad repo, branch or path"})),
         )
-    })
-    .await
-    .ok()
-    .flatten();
+            .into_response();
+    }
+    let r = tokio::task::spawn_blocking(move || app.read_file(&q.repo, branch.as_deref(), &q.path))
+        .await
+        .unwrap_or_else(|_| {
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "read failed"}),
+            ))
+        });
     match r {
-        None => StatusCode::NOT_FOUND.into_response(),
-        Some(b) if b.len() > MAX_VIEW => {
-            (StatusCode::PAYLOAD_TOO_LARGE, "file over 1 MB").into_response()
-        }
-        Some(b) => (
-            [("content-type", "text/plain; charset=utf-8")],
-            String::from_utf8_lossy(&b).into_owned(),
+        Err((code, v)) => (code, Json(v)).into_response(),
+        Ok((_, b, _)) if b.len() > MAX_VIEW => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"error": "file over 1 MB"})),
         )
             .into_response(),
+        Ok((branch, b, note)) => {
+            let mut res = (
+                [("content-type", "text/plain; charset=utf-8")],
+                String::from_utf8_lossy(&b).into_owned(),
+            )
+                .into_response();
+            if let Ok(v) = axum::http::HeaderValue::from_str(&branch) {
+                res.headers_mut().insert("x-muninn-branch", v);
+            }
+            if let Some(n) = note {
+                res.headers_mut()
+                    .insert("x-muninn-note", axum::http::HeaderValue::from_static(n));
+            }
+            res
+        }
     }
 }
 
 async fn healthz() -> &'static str {
     "ok"
 }
-async fn readyz(State(app): State<Arc<App>>) -> (StatusCode, Json<Value>) {
-    // The store client is blocking (it runs its own runtime), so query it off the async workers.
-    let a = app.clone();
-    let (missing, embed_pending) =
-        tokio::task::spawn_blocking(move || (a.missing_repos(), a.embed_pending()))
-            .await
+impl App {
+    /// The ingest part of /readyz: the running job, the waiting ones, throughput and ETA (of
+    /// the running job), plus the older flat fields indexweb and muninn-stats read.
+    pub fn ingest_status(&self) -> Value {
+        let active = self.running.lock().unwrap().first().cloned();
+        let queue = self.queue.snapshot();
+        let last_rate = *self.last_rate.lock().unwrap();
+        let now = now_ms();
+        let (per_min, eta) = match &active {
+            Some(p) => {
+                let r = queue::files_per_min(p.done(), now.saturating_sub(p.started_ms), last_rate);
+                (r, queue::eta_s(p.total().saturating_sub(p.done()), r))
+            }
+            None if queue.is_empty() => (0.0, None),
+            None => (last_rate, None),
+        };
+        json!({
+            "active": active.as_ref().map(|p| json!({
+                "repo": p.repo, "branch": p.branch, "kind": p.kind,
+                "done": p.done(), "total": p.total(),
+                "elapsed_ms": now.saturating_sub(p.started_ms),
+            })),
+            "queue": queue.iter().map(|(r, b)| json!({"repo": r, "branch": b})).collect::<Vec<_>>(),
+            "files_per_min": (per_min * 10.0).round() / 10.0,
+            "eta_s": eta,
+            "active_repo": active.as_ref().map(|p| &p.repo),
+            "active_ms": active.as_ref().map(|p| now.saturating_sub(p.started_ms)),
+            "files_done": active.as_ref().map_or(0, |p| p.done()),
+            "files_total": active.as_ref().map_or(0, |p| p.total()),
+            "queued": !queue.is_empty(),
+            "queued_jobs": queue.len(),
+        })
+    }
+
+    /// The /readyz status, computed at most every `STATUS_TTL`: its store queries (repos with
+    /// files, pending embeddings) share the write connection with ingest.
+    pub fn status(&self) -> (StatusCode, Value) {
+        if let Some((t, code, v)) = self.status_cache.lock().unwrap().as_ref()
+            && t.elapsed() < STATUS_TTL
+        {
+            return (*code, v.clone());
+        }
+        let (missing, embed_pending) = (self.missing_repos(), self.embed_pending());
+        let n = self.indexes.known_len();
+        let qc = self
+            .qcache
+            .lock()
+            .map(|c| (c.hits, c.len()))
             .unwrap_or_default();
-    let n = app
-        .indexes
-        .try_lock()
-        .map(|g| g.len())
-        .unwrap_or(usize::MAX);
-    let active = app.active.try_lock().ok().and_then(|g| g.clone());
-    let qc = app
-        .qcache
-        .lock()
-        .map(|c| (c.hits, c.len()))
-        .unwrap_or_default();
-    let ingest = json!({
-        "active_repo": active.as_ref().map(|a| &a.0),
-        "active_ms": active.as_ref().map(|a| now_ms().saturating_sub(a.1)),
-        "files_done": app.files_done.load(Ordering::Relaxed),
-        "files_total": app.files_total.load(Ordering::Relaxed),
-        "queued": app.gate.available_permits() == 0,
-    });
-    (
-        if n > 0 {
+        let code = if n > 0 {
             StatusCode::OK
         } else {
             StatusCode::SERVICE_UNAVAILABLE
-        },
-        Json(
-            json!({"missing": missing, "repos": if n == usize::MAX { Value::Null } else { json!(n) }, "ingest": ingest, "loaded": app.load_done.load(Ordering::Relaxed), "to_load": app.load_total.load(Ordering::Relaxed), "last_index_lag_ms": app.lag_ms.load(Ordering::Relaxed), "pushes": app.pushes.load(Ordering::Relaxed), "cache_hits": qc.0, "cache_size": qc.1, "embedded_backfill": app.embed_done.load(Ordering::Relaxed), "embed_pending": embed_pending, "queues": {"embed": muninn_core::EMBED_GATE.stats(), "rerank": muninn_core::RERANK_GATE.stats()}}),
-        ),
-    )
+        };
+        let v = json!({"epoch": self.epoch, "missing": missing, "repos": n, "index_cache": self.indexes.stats(), "ingest": self.ingest_status(), "loaded": self.load_done.load(Ordering::Relaxed), "to_load": self.load_total.load(Ordering::Relaxed), "last_index_lag_ms": self.lag_ms.load(Ordering::Relaxed), "pushes": self.pushes.load(Ordering::Relaxed), "cache_hits": qc.0, "cache_size": qc.1, "embedded_backfill": self.embed_done.load(Ordering::Relaxed), "embed_pending": embed_pending, "embed_failed": self.metrics.total("muninn_embed_failed_total") as u64, "stale": self.stale.lock().unwrap().len(), "queues": {"embed": muninn_core::EMBED_GATE.stats(), "rerank": muninn_core::RERANK_GATE.stats()}});
+        *self.status_cache.lock().unwrap() = Some((Instant::now(), code, v.clone()));
+        (code, v)
+    }
+}
+
+async fn readyz(State(app): State<Arc<App>>) -> (StatusCode, Json<Value>) {
+    // The store client is blocking (it runs its own runtime), so query it off the async workers.
+    tokio::task::spawn_blocking(move || app.status())
+        .await
+        .map(|(c, v)| (c, Json(v)))
+        .unwrap_or((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "status failed"})),
+        ))
+}
+
+/// GET /metrics: Prometheus text format (bearer like every non-probe route).
+async fn metrics_route(State(app): State<Arc<App>>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match tokio::task::spawn_blocking(move || app.render_metrics()).await {
+        Ok(body) => (
+            [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+            body,
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -1443,7 +2419,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/webhook/push", post(webhook))
         .route("/search", get(search))
         .route("/graph", get(graph))
-        .route("/repos", get(repos))
+        .route("/repos", get(repos::list).post(repos::register))
+        .route("/repos/{name}", delete(repos::disable))
+        .route("/metrics", get(metrics_route))
         .route("/live", post(live))
         .route("/file", get(file))
         .route("/symbol", get(symbols::lookup))
@@ -1453,6 +2431,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/symbols/reindex", post(symbols::reindex))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .merge(grep::routes())
         .with_state(app)
 }
 
@@ -1479,7 +2458,7 @@ pub fn require_token(router: Router, token: String) -> Router {
                         .headers()
                         .get(axum::http::header::AUTHORIZATION)
                         .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.strip_prefix("Bearer "))
+                        .and_then(muninn_core::auth::bearer)
                         .is_some_and(|given| token_matches(given, &token));
                 if authed {
                     next.run(req).await
@@ -1526,10 +2505,7 @@ mod tests {
                 }],
                 None,
             );
-            app.indexes
-                .lock()
-                .unwrap()
-                .insert(name.into(), std::sync::Arc::new(std::sync::Mutex::new(ix)));
+            app.indexes.insert(name, ix);
         }
         let q = super::Q {
             q: "tiedword".into(),
@@ -1541,6 +2517,7 @@ mod tests {
             kind: None,
             context: None,
             expand: None,
+            ..Default::default()
         };
         let v = super::search_blocking(&app, q).0;
         let repos: Vec<&str> = v["hits"]
@@ -1550,6 +2527,114 @@ mod tests {
             .map(|h| h["repo"].as_str().unwrap())
             .collect();
         assert_eq!(repos, ["alpha", "beta", "kappa"]);
+    }
+
+    fn app_with(repos: &[(&str, &[(&str, &str)])]) -> std::sync::Arc<super::App> {
+        let app = super::App::new(std::env::temp_dir(), None);
+        for (name, files) in repos {
+            let mut ix = muninn_core::Index::new(name);
+            ix.apply_push(
+                "main",
+                files
+                    .iter()
+                    .map(|(p, t)| muninn_core::Change::Upsert {
+                        path: p.to_string(),
+                        text: t.to_string(),
+                    })
+                    .collect(),
+                None,
+            );
+            app.indexes.insert(name, ix);
+        }
+        app
+    }
+
+    fn hits_of(v: &serde_json::Value) -> Vec<(String, String)> {
+        v["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                (
+                    h["repo"].as_str().unwrap().to_string(),
+                    h["path"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// An unscoped search ranks by evidence across repos: a strong match in "zeta" beats a weak
+    /// one in "alpha" (per-repo fusion tied them at rank 1 and the name put alpha first).
+    #[test]
+    fn unscoped_search_ranks_one_list_across_repos() {
+        let app = app_with(&[
+            (
+                "alpha",
+                &[(
+                    "a.rs",
+                    "fn misc() { /* globalword once among many other words here */ }\n",
+                )],
+            ),
+            (
+                "zeta",
+                &[("z.rs", "fn globalword() { /* globalword globalword */ }\n")],
+            ),
+        ]);
+        let q = super::Q {
+            q: "globalword".into(),
+            mode: Some(muninn_core::Mode::Lexical),
+            ..Default::default()
+        };
+        let v = super::search_blocking(&app, q).0;
+        assert_eq!(
+            hits_of(&v),
+            [
+                ("zeta".into(), "z.rs".into()),
+                ("alpha".into(), "a.rs".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn repo_lists_exclude_globs_and_demoted_paths() {
+        let app = app_with(&[
+            ("a", &[("src/x.rs", "fn listword() {}\n")]),
+            ("b", &[("src/x.rs", "fn listword() {}\n")]),
+            (
+                "c",
+                &[
+                    ("src/a_test.rs", "fn listword() {}\n"),
+                    ("src/b.rs", "fn listword() {}\n"),
+                    ("docs/listword.md", "listword\n"),
+                ],
+            ),
+        ]);
+        let q = |repo: &str, exclude: Option<&str>| super::Q {
+            q: "listword".into(),
+            repo: Some(repo.into()),
+            mode: Some(muninn_core::Mode::Lexical),
+            exclude: exclude.map(String::from),
+            ..Default::default()
+        };
+        let v = super::search_blocking(&app, q("a, b", None)).0;
+        let repos: Vec<String> = hits_of(&v).into_iter().map(|h| h.0).collect();
+        assert_eq!(repos, ["a", "b"], "comma list searches just those repos");
+        let v = super::search_blocking(&app, q("c", Some("*.md"))).0;
+        assert_eq!(
+            hits_of(&v),
+            [
+                ("c".into(), "src/b.rs".into()),
+                ("c".into(), "src/a_test.rs".into())
+            ],
+            "md excluded; the test file ranks below its twin"
+        );
+        assert_eq!(super::Demote::for_query("tests for the parser").factor, 1.0);
+        assert!(super::Demote::for_query("parser").demoted("crates/x/tests/a.rs"));
+        assert!(!super::Demote::for_query("parser").demoted("src/lib.rs"));
+        assert_eq!(
+            super::symbol_words("parse_config x"),
+            ["parse_config", "parseconfig", "parse", "config"]
+        );
     }
 
     fn rss_kb() -> u64 {
@@ -1667,10 +2752,7 @@ mod tests {
             }],
             None,
         );
-        app.indexes
-            .lock()
-            .unwrap()
-            .insert("r".into(), std::sync::Arc::new(std::sync::Mutex::new(ix)));
+        app.indexes.insert("r", ix);
         let q = || super::Q {
             q: "cachedword".into(),
             repo: None,
@@ -1681,6 +2763,7 @@ mod tests {
             kind: None,
             context: None,
             expand: None,
+            ..Default::default()
         };
         let a = super::search_blocking(&app, q()).0;
         assert_eq!(a["hits"].as_array().unwrap().len(), 1);
@@ -1735,10 +2818,7 @@ mod tests {
                 }],
                 None,
             );
-            app.indexes
-                .lock()
-                .unwrap()
-                .insert(name.into(), std::sync::Arc::new(std::sync::Mutex::new(ix)));
+            app.indexes.insert(name, ix);
         }
         let q = super::Q {
             q: "timedword".into(),
@@ -1750,6 +2830,7 @@ mod tests {
             kind: None,
             context: None,
             expand: None,
+            ..Default::default()
         };
         let v = super::search_blocking(&app, q).0;
         assert_eq!(v["hits"].as_array().unwrap().len(), 2);
@@ -2029,17 +3110,18 @@ mod ingest_tests {
         let n = app.index_push("r", "main", None, &sha);
         assert_eq!(n, files + 1);
         assert_eq!(
-            app.files_done.load(std::sync::atomic::Ordering::Relaxed),
-            (files + 1) as u64
+            app.metrics.counter("muninn_ingest_files_total", &[]),
+            (files + 1) as f64
         );
-        let ix = app.indexes.lock().unwrap().get("r").unwrap().clone();
+        assert!(!app.ingesting(), "the job left the running list");
+        let ix = app.indexes.get("r").unwrap();
         let chunks = ix.lock().unwrap().chunk_count();
         let sizes = calls.lock().unwrap().clone();
         assert_eq!(sizes.iter().sum::<usize>(), chunks, "{sizes:?}");
         assert!(chunks >= files * 3, "{chunks}");
         let (last, full) = sizes.split_last().unwrap();
         assert!(
-            full.iter().all(|&s| s >= super::INGEST_EMBED_TEXTS),
+            full.iter().all(|&s| s >= muninn_core::ingest::BATCH_TEXTS),
             "{sizes:?}"
         );
         assert!(*last >= 1 && sizes.len() < files / 4, "{sizes:?}");
@@ -2055,7 +3137,159 @@ mod ingest_tests {
         calls.lock().unwrap().clear();
         assert_eq!(app.index_push("r", "main", Some(&sha), &sha2), 1);
         assert_eq!(calls.lock().unwrap().len(), 1);
-        assert_eq!(app.files_done.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            app.metrics.counter("muninn_ingest_files_total", &[]),
+            (files + 2) as f64
+        );
+        assert_eq!(app.indexed_sha("r", "main").as_deref(), Some(sha2.as_str()));
+        // The same commit again: recorded as indexed, nothing to do.
+        assert_eq!(app.index_push("r", "main", Some(&sha), &sha2), 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Returns no vector for any text, like a model server that timed out.
+    struct DeadEmb;
+    impl muninn_core::Embedder for DeadEmb {
+        fn embed(&self, texts: &[String]) -> Vec<Vec<f32>> {
+            texts.iter().map(|_| Vec::new()).collect()
+        }
+    }
+
+    #[test]
+    fn embed_failures_are_counted_and_files_still_indexed() {
+        let (root, dir) = temp_repo("embedfail");
+        std::fs::write(dir.join("a.rs"), "fn alpha() {}\n\nfn beta() {}\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "one"]);
+        let sha = git(&dir, &["rev-parse", "HEAD"]);
+        let app =
+            super::App::with_backends(root.clone(), None, None, Some(Box::new(DeadEmb)), None);
+        assert_eq!(app.index_push("r", "main", None, &sha), 1);
+        let failed = app
+            .metrics
+            .counter("muninn_embed_failed_total", &[("stage", "ingest")]);
+        assert!(failed >= 2.0, "{failed}");
+        let ix = app.indexes.get("r").unwrap();
+        assert!(
+            ix.lock().unwrap().base_has("a.rs", None),
+            "lexical search still has it"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn diff_starts_at_the_indexed_commit_not_the_webhook_before() {
+        // A lost push: c2 never reached indexd; the push of c3 says before=c2. Diffing c2..c3
+        // would miss c2's file, diffing from the indexed c1 does not.
+        let (root, dir) = temp_repo("lost");
+        std::fs::write(dir.join("one.rs"), "fn one() {}\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "c1"]);
+        let c1 = git(&dir, &["rev-parse", "HEAD"]);
+        let app = super::App::new(root.clone(), None);
+        assert_eq!(app.index_push("r", "main", None, &c1), 1);
+        std::fs::write(dir.join("two.rs"), "fn two() {}\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "c2"]);
+        let c2 = git(&dir, &["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("three.rs"), "fn three() {}\n").unwrap();
+        std::fs::remove_file(dir.join("one.rs")).unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "c3"]);
+        let c3 = git(&dir, &["rev-parse", "HEAD"]);
+        assert_eq!(app.index_push("r", "main", Some(&c2), &c3), 3);
+        let ix = app.indexes.get("r").unwrap();
+        let i = ix.lock().unwrap();
+        assert!(
+            i.base_has("two.rs", None),
+            "the lost push's file is indexed"
+        );
+        assert!(i.base_has("three.rs", None));
+        assert!(!i.base_has("one.rs", None));
+        drop(i);
+        assert_eq!(app.indexed_sha("r", "main").as_deref(), Some(c3.as_str()));
+        // An unknown commit is an error and leaves the recorded commit alone.
+        let bogus = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(app.index_push("r", "main", None, bogus), 0);
+        assert_eq!(app.indexed_sha("r", "main").as_deref(), Some(c3.as_str()));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn full_index_reads_blobs_in_windows() {
+        let (root, dir) = temp_repo("window");
+        let files = super::BLOB_WINDOW * 2 + 7;
+        for i in 0..files {
+            std::fs::write(dir.join(format!("f{i}.txt")), format!("file {i}\n")).unwrap();
+        }
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "many"]);
+        let sha = git(&dir, &["rev-parse", "HEAD"]);
+        let (dels, ups) = super::plan_changes(&dir, None, &sha).unwrap();
+        assert!(dels.is_empty());
+        assert_eq!(ups.len(), files);
+        let app = super::App::new(root.clone(), None);
+        assert_eq!(app.index_push("r", "main", None, &sha), files);
+        let ix = app.indexes.get("r").unwrap();
+        assert!(
+            ix.lock()
+                .unwrap()
+                .base_has(&format!("f{}.txt", files - 1), None)
+        );
+        // A broken mirror is an error, not a tree of deleted files.
+        assert!(super::plan_changes(&root.join("absent"), None, &sha).is_none());
+        assert!(
+            super::read_blobs_checked(&root.join("absent"), &sha, &["f0.txt".into()]).is_none()
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+    #[test]
+    fn blob_stream_reads_windows_and_flags_a_failed_read() {
+        let (root, dir) = temp_repo("stream");
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("bin.dat"), [0u8, 255, 0]).unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "one"]);
+        let sha = git(&dir, &["rev-parse", "HEAD"]);
+        let ups: Vec<String> = vec!["a.txt".into(), "bin.dat".into()];
+        let stream = |d: &PathBuf, failed: &Mutex<bool>| {
+            super::BlobStream {
+                dir: d,
+                commit: &sha,
+                deletes: vec!["gone.rs".to_string()].into_iter(),
+                upserts: &ups,
+                next: 0,
+                window: Vec::new().into_iter(),
+                failed,
+            }
+            .collect::<Vec<Change>>()
+        };
+        let ok = Mutex::new(false);
+        let s = super::BlobStream {
+            dir: &dir,
+            commit: &sha,
+            deletes: Vec::new().into_iter(),
+            upserts: &ups,
+            next: 0,
+            window: Vec::new().into_iter(),
+            failed: &ok,
+        };
+        assert_eq!(s.size_hint(), (2, Some(2)), "the count is known up front");
+        let got = stream(&dir, &ok);
+        assert_eq!(
+            by_path(&got),
+            [
+                ("a.txt".to_string(), "upsert"),
+                ("bin.dat".into(), "delete"),
+                ("gone.rs".into(), "delete"),
+            ]
+        );
+        assert!(!*ok.lock().unwrap());
+        // A mirror git cannot read ends the stream after the deletes and flags the job.
+        let failed = Mutex::new(false);
+        let got = stream(&root.join("absent"), &failed);
+        assert_eq!(by_path(&got), [("gone.rs".to_string(), "delete")]);
+        assert!(*failed.lock().unwrap());
         std::fs::remove_dir_all(&root).ok();
     }
 }

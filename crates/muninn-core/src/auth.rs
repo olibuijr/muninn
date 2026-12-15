@@ -3,6 +3,17 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 /// Constant-time comparison of a presented secret with the expected one (length is not hidden).
+/// The token of an `Authorization: Bearer <token>` value. The scheme matches
+/// case-insensitively (RFC 9110 section 11.1: `bearer x` and `BEARER x` are valid) and may be
+/// followed by more than one space.
+pub fn bearer(v: &str) -> Option<&str> {
+    let (scheme, rest) = v.trim_start().split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| rest.trim())
+        .filter(|t| !t.is_empty())
+}
+
 pub fn token_matches(given: &str, expected: &str) -> bool {
     given.len() == expected.len()
         && given
@@ -43,7 +54,7 @@ impl Tokens {
 
     /// Resolve an `Authorization: Bearer` header value to a request context.
     pub fn resolve(&self, header: Option<&str>, run_id: Option<String>) -> Option<Ctx> {
-        let tok = header?.strip_prefix("Bearer ")?;
+        let tok = bearer(header?)?;
         let h = hex::encode(Sha256::digest(tok.as_bytes()));
         self.0.iter().find(|t| t.sha256 == h).map(|t| t.ctx(run_id))
     }
@@ -51,7 +62,17 @@ impl Tokens {
 
 #[cfg(test)]
 mod tests {
-    use super::token_matches;
+    use super::{bearer, token_matches};
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        assert_eq!(bearer("Bearer abc"), Some("abc"));
+        assert_eq!(bearer("bearer abc"), Some("abc"));
+        assert_eq!(bearer("BEARER   abc "), Some("abc"));
+        assert_eq!(bearer("Basic abc"), None);
+        assert_eq!(bearer("Bearer "), None);
+        assert_eq!(bearer("Bearerabc"), None);
+    }
 
     #[test]
     fn token_compare() {

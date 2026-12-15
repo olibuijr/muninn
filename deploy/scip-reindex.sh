@@ -7,13 +7,27 @@
 #      MUNINN_SCIP_MEM_HIGH (5G), MUNINN_SCIP_MEM_MAX (6G), MUNINN_SCIP_LOCK, MUNINN_SCIP_LOCK_WAIT seconds (7200).
 set -uo pipefail
 
+# Reads the KEY=VALUE lines of a systemd EnvironmentFile without running it as shell code (a value
+# with spaces needs no quoting there and broke `. index.env`): one pair of surrounding quotes is
+# removed, as systemd does, and variables already set in the environment win.
+load_env() {
+    local line k v
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in '' | '#'* | ';'*) continue ;; esac
+        k=${line%%=*} v=${line#*=}
+        [[ $k != "$line" && $k =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+        [[ -v $k ]] && continue
+        if [[ ${#v} -ge 2 && ( $v == \"*\" || $v == \'*\' ) ]]; then v=${v:1:${#v}-2}; fi
+        export "$k=$v"
+    done <"$1"
+}
 if [ -z "${MUNINN_PG_URL:-}" ] && [ -r "$HOME/.config/muninn/index.env" ]; then
-    set -a; . "$HOME/.config/muninn/index.env"; set +a
+    load_env "$HOME/.config/muninn/index.env"
 fi
 bin="${MUNINN_SCIP_BIN:-$HOME/.local/bin/muninn-scip}"
 lock="${MUNINN_SCIP_LOCK:-$HOME/.cache/muninn/scip.lock}"
 min_avail="${MUNINN_SCIP_MIN_AVAIL_GB:-7}"
-if [ $# -gt 0 ]; then repos=("$@"); else read -ra repos <<< "${MUNINN_SCIP_REPOS:-}"; fi
+if [ $# -gt 0 ]; then repos=("$@"); else list=${MUNINN_SCIP_REPOS:-}; read -ra repos <<< "${list//,/ }"; fi
 [ ${#repos[@]} -gt 0 ] || { echo "scip-reindex: name repos or set MUNINN_SCIP_REPOS"; exit 0; }
 
 # Under systemd stdout already goes to the journal; from a terminal, copy it there too.

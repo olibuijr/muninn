@@ -48,6 +48,19 @@ scripts/eval/gen-cases.sh myrepo 60 > scripts/eval/cases-myrepo.tsv
 
 Hand-written cases can go in any extra `cases-*.tsv`.
 
+Unscoped cases (a search over every repo, what `search_all` and the prompt hook do) use `*` as
+repo and repo-qualified expectations, `repo::path#symbol`, so a hit only counts from the right
+repo:
+
+```sh
+scripts/eval/gen-unscoped.sh 20 > scripts/eval/cases-unscoped.tsv        # 20 per indexed repo
+scripts/eval/gen-unscoped.sh 30 api web > scripts/eval/cases-unscoped.tsv
+muninn eval scripts/eval/cases-unscoped.tsv --mode all -k 10 --json /tmp/before.json
+```
+
+A name defined in several repos only counts in the repo it was sampled from, so these cases are
+harder than the per-repo ones; compare runs (`--compare`) rather than reading the level.
+
 Case files are about your own code, so they are not committed here (`scripts/eval/cases-*.tsv`
 is ignored); keep them in your fork or next to your index.
 

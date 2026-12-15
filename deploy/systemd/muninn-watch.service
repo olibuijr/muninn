@@ -5,7 +5,9 @@ Wants=muninn-indexd.service
 
 [Service]
 EnvironmentFile=%h/.config/muninn/index.env
-# MUNINN_WATCH=repo=/path/to/checkout,... in index.env (or a drop-in) names the checkouts to watch.
+# Watches the worktree of every enabled repo in indexd's GET /repos (re-read every minute; set it
+# with muninn enroll). MUNINN_WATCH=repo=/path/to/checkout,... in index.env (or a drop-in) adds
+# checkouts and wins on a name clash.
 ExecStart=%h/.local/bin/muninn-watch
 Restart=always
 RestartSec=5

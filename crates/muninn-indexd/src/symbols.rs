@@ -559,6 +559,21 @@ pub async fn explain(State(app): State<Arc<App>>, Query(q): Query<EQ>) -> Json<V
         match s.symbol_explain(q.name.trim(), q.repo.as_deref(), top, &hosted) {
             Ok(mut v) => {
                 fill_code(&app, &mut v);
+                if v["source"] == "none" {
+                    let repos = match &q.repo {
+                        Some(r) => vec![r.clone()],
+                        None => app.indexes.names(),
+                    };
+                    let sug = crate::grep::chunk_suggestions(s, &repos, q.name.trim(), 5);
+                    if !sug.is_empty() {
+                        v["note"] = json!(format!(
+                            "{}; did you mean: {}?",
+                            v["note"].as_str().unwrap_or_default(),
+                            sug.join(", ")
+                        ));
+                        v["suggestions"] = json!(sug);
+                    }
+                }
                 Json(v)
             }
             Err(e) => Json(json!({"error": e})),

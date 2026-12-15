@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+mod admin;
 mod agent;
 mod eval;
 mod review;
@@ -12,18 +13,28 @@ const USAGE: &str = "usage: muninn <command> [--json]
   muninn symbol <name> [--repo R] [-k N]
   muninn repos
   muninn doctor                 check the daemons and tokens
+  muninn status                 indexd readiness, ingest progress and ETA, stale repos, metrics
+  muninn enroll <path> [--name N] [--no-watch] [--scip|--no-scip] [--force]
+                                on the index host: bare mirror in MUNINN_REPOS_DIR, hooks, remote
+                                `index`, then register with indexd (POST /repos) and index HEAD
+  muninn unenroll <name> [--purge] [--unhook]   stop indexing a repo (--purge drops its data)
   muninn skill [--install DIR]  print the agent skill, or write DIR/muninn/SKILL.md
   muninn hook prompt|pre|post   Claude Code / Codex hooks (event JSON on stdin)
-  muninn mcp-header [--plain]   Authorization header for MCP clients (headersHelper)
+  muninn mcp-header [--plain]   MCP headers (headersHelper): Authorization plus X-Muninn-Repo /
+                                X-Muninn-Cwd for the current checkout; --plain: the bearer only
   muninn --version
-  muninn search <query> [--repo R] [--branch B] [--mode lexical|semantic|hybrid] [-k N]
+  muninn search <query> [--repo R|R1,R2] [--branch B] [--mode lexical|semantic|hybrid] [-k N]
+                [--path GLOB] [--exclude GLOB,GLOB]
   muninn eval <cases.tsv>... [--mode lexical|semantic|hybrid|all] [-k N] [--repo R] [--branch B]
               [--json out.json] [--min-recall X] [--expand none|heuristic|llm|both]
               [--param key=value]... [-v]
   muninn eval --compare a.json b.json [-v]
   muninn expand <query> [--mode heuristic|llm|both] [-n N]
   muninn review list|approve <id>|reject <id>|approve-all --older-than 7d  (memory review queue)
-env: MUNINN_INDEXD_URL (default http://127.0.0.1:7410), MUNINN_INDEXD_TOKEN or ~/.config/muninn/indexd-token;
+env: MUNINN_INDEXD_URL (default http://127.0.0.1:7410), MUNINN_INDEXD_TOKEN, ~/.config/muninn/indexd-token
+     or MUNINN_INDEXD_TOKEN in the server's index.env (MUNINN_ENV_FILE);
+     enroll: MUNINN_REPOS_DIR (else index.env, else ~/.local/share/muninn/repos), MUNINN_HOOKS_DIR
+       (~/.local/share/muninn/hooks: index-push and reference-transaction are written there when missing);
      MUNINN_MEMORYD_URL (default http://127.0.0.1:7412), MUNINN_TOKEN, MUNINN_TOKEN_CMD or ~/.config/muninn/token;
      settings also come from ~/.config/muninn/client.env (KEY=VALUE);
      hooks: MUNINN_HOOK_REPOS (comma-separated paths, trailing * allowed), MUNINN_MCP_NAME (muninn),
@@ -55,6 +66,27 @@ fn main() {
                     println!("{v}");
                 }
                 if cmd == "doctor" && v["ok"] != serde_json::json!(true) {
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                if json_out {
+                    println!("{}", serde_json::json!({"error": e}));
+                } else {
+                    eprintln!("muninn: {e}");
+                }
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(cmd @ ("enroll" | "unenroll" | "status")) = a.first().map(String::as_str) {
+        match admin::run(cmd, &a[1..], json_out) {
+            Ok(v) => {
+                if json_out {
+                    println!("{v}");
+                }
+                if cmd == "status" && v["ok"] != serde_json::json!(true) {
                     std::process::exit(1);
                 }
             }
@@ -107,6 +139,8 @@ fn search(a: &[String]) {
             "--repo" => "repo",
             "--branch" => "branch",
             "--mode" => "mode",
+            "--path" => "path",
+            "--exclude" => "exclude",
             "-k" => "k",
             o => die(&format!("unknown flag {o}")),
         };

@@ -13,10 +13,12 @@ Restart=always
 RestartSec=5
 Nice=10
 IOSchedulingClass=idle
-# Measured peak: about 440 MB with 20 repos loaded and queries running. Indexer children
-# (rust-analyzer, scip-typescript) share this cgroup; SCIP runs for large Rust workspaces need
-# several GB, so run them with muninn-scip.timer instead.
-MemoryMax=1G
+# Repo indexes are held under MUNINN_INDEX_BUDGET_MB (default 1200 MB; least recently used
+# repos are evicted past it), so the limits sit above that budget plus ingest and query buffers.
+# Indexer children (rust-analyzer, scip-typescript) share this cgroup; SCIP runs for large Rust
+# workspaces need several GB, so run them with muninn-scip.timer instead.
+MemoryHigh=1700M
+MemoryMax=2G
 # An OOM kill of an indexer child must not stop the daemon with it.
 OOMPolicy=continue
 TasksMax=256

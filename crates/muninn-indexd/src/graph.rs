@@ -88,12 +88,49 @@ fn pack(radii: &[f32], gap: f32) -> Vec<(f32, f32)> {
     placed.into_iter().map(|p| (p.0, p.1)).collect()
 }
 
-pub fn build(store: &PgStore, scope: &str, limit: usize, k: i64, version: &str) -> Value {
+/// Source chunks the similarity edges start from, at most: the HNSW lateral join costs about
+/// 2.5 ms per source, and 20000 sources took ~50 s for the all-repos graph.
+pub const SIMILAR_SOURCES: i64 = 4000;
+
+/// `%name%` for LIKE, lower-cased, with `%`, `_` and `\` escaped.
+pub fn name_pattern(name: &str) -> String {
+    let mut s = String::from("%");
+    for ch in name.to_lowercase().chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            s.push('\\');
+        }
+        s.push(ch);
+    }
+    s.push('%');
+    s
+}
+
+/// The graph of `scope` ("all": files of every repo; a repo name: its files and chunks).
+/// `name` keeps only files whose path contains it (case-insensitive) and, for one repo,
+/// chunks whose path or symbol contains it, plus the files holding those chunks.
+pub fn build(
+    store: &PgStore,
+    scope: &str,
+    limit: usize,
+    k: i64,
+    version: &str,
+    name: Option<&str>,
+) -> Value {
     let t0 = std::time::Instant::now();
     let single = scope != "all";
     let repo_filter = single.then_some(scope);
+    let like = name.map(name_pattern);
     let mut files = store.graph_files(repo_filter);
     files.retain(|f| !f.0.starts_with("oh-my-pi"));
+    let mut chunks = Vec::new();
+    if single {
+        chunks = store.graph_chunks(scope, limit as i64, like.as_deref());
+    }
+    if let Some(nm) = name.map(str::to_lowercase) {
+        let holding: std::collections::HashSet<&str> =
+            chunks.iter().map(|c| c.path.as_str()).collect();
+        files.retain(|f| f.1.to_lowercase().contains(&nm) || holding.contains(f.1.as_str()));
+    }
     let mut repos: Vec<String> = files
         .iter()
         .map(|f| f.0.clone())
@@ -172,11 +209,12 @@ pub fn build(store: &PgStore, scope: &str, limit: usize, k: i64, version: &str) 
     }
 
     let level;
-    let cap_src = (limit as i64).min(20000);
+    let cap_src = (limit as i64).min(SIMILAR_SOURCES);
     if single {
         level = "chunks";
-        let budget = limit.saturating_sub(n.label.len()) as i64;
-        for c in store.graph_chunks(scope, budget) {
+        let budget = limit.saturating_sub(n.label.len());
+        chunks.truncate(budget);
+        for c in &chunks {
             let Some(&fi) = n.ids.get(&format!("f:{}:{}", c.repo, c.path)) else {
                 continue;
             };
@@ -198,7 +236,7 @@ pub fn build(store: &PgStore, scope: &str, limit: usize, k: i64, version: &str) 
             e.push((fi, i, E_CONTAINS, 1.0));
         }
         let mut seen = std::collections::HashSet::new();
-        for s in store.graph_similar(repo_filter, k, 0.55f64, cap_src) {
+        for s in store.graph_similar(repo_filter, k, 0.55f64, cap_src, like.as_deref()) {
             let (Some(&a), Some(&b)) = (
                 n.ids.get(&format!("c:{}:{}", s.a.0, s.a.1)),
                 n.ids.get(&format!("c:{}:{}", s.b.0, s.b.1)),
@@ -213,7 +251,7 @@ pub fn build(store: &PgStore, scope: &str, limit: usize, k: i64, version: &str) 
     } else {
         level = "files";
         let mut agg: HashMap<(u32, u32), (f32, u32)> = HashMap::new();
-        for s in store.graph_similar(None, k, 0.55f64, cap_src) {
+        for s in store.graph_similar(None, k, 0.55f64, cap_src, like.as_deref()) {
             let (Some(&a), Some(&b)) = (
                 n.ids.get(&format!("f:{}:{}", s.a.0, s.a.2)),
                 n.ids.get(&format!("f:{}:{}", s.b.0, s.b.2)),
@@ -312,7 +350,7 @@ pub fn build(store: &PgStore, scope: &str, limit: usize, k: i64, version: &str) 
             .collect::<Vec<_>>()
     };
     json!({
-        "version": version, "scope": scope, "level": level, "k": k,
+        "version": version, "scope": scope, "name": name, "level": level, "k": k,
         "generated_ms": t0.elapsed().as_millis() as u64,
         "repos": repos,
         "n": {

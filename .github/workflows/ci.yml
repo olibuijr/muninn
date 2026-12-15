@@ -17,4 +17,4 @@ jobs:
       - name: Shell syntax
         run: |
           bash -n release.sh deploy/install.sh deploy/client.sh deploy/scip-reindex.sh
-          sh -n deploy/backfill.sh deploy/hooks/reference-transaction
+          sh -n deploy/backfill.sh deploy/hooks/reference-transaction deploy/hooks/index-push

@@ -5,7 +5,9 @@
 #   MUNINN_HOOK_REPOS='~/src/api,~/src/acme-*' ...    repos where grep waits for the index
 #
 # Writes ~/.config/muninn/client.env and ~/.config/muninn/token (0600). The token never goes into
-# an agent's config: Claude Code fetches it through `muninn mcp-header` at connect time.
+# an agent's config: Claude Code fetches it through `muninn mcp-header` at connect time, which also
+# sends the checkout's repo (X-Muninn-Repo, X-Muninn-Cwd) so the index tools default to it; Codex
+# sessions pass a cwd argument instead.
 set -euo pipefail
 host=${MUNINN_HOST:-http://127.0.0.1}
 command -v muninn >/dev/null || { echo "install the muninn binary into PATH first" >&2; exit 1; }

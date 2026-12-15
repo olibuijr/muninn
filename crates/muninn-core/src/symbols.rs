@@ -214,20 +214,41 @@ pub struct HitSpan {
 
 type Row = postgres::Row;
 
-/// Tree-sitter definitions from `ix_chunks`, one per (repo, path, start line). Columns: repo,
-/// path, start_line, end_line, symbol, kind, hash, text.
+/// The lines of chunk `c` (an `ix_chunks` row) as its file sits on a committed branch: the
+/// file row's `spans` entry for its hash, on the first branch of `$PREFER` that has the file,
+/// else the chunk's own lines (those of the first file version that produced it). Use as
+/// `left join lateral (CHUNK_SPAN_SQL) p on true` and read `coalesce(p.sl, c.start_line)`.
+pub const CHUNK_SPAN_SQL: &str = "select f.spans[(2 * h.i - 1)::int] sl, f.spans[(2 * h.i)::int] el
+      from ix_files f, unnest(f.hashes) with ordinality as h(hash, i)
+      where f.repo = c.repo and f.path = c.path and f.branch <> 'live'
+        and f.spans is not null and h.hash = c.hash
+      order by array_position($PREFER::text[], f.branch) nulls last, f.branch
+      limit 1";
+
+/// Tree-sitter definitions from `ix_chunks`, one per (repo, path, start line), with the lines
+/// of the preferred branch's file version (`CHUNK_SPAN_SQL`). Columns: repo, path,
+/// start_line, end_line, symbol, kind, hash, text.
 fn chunk_def_rows<C: GenericClient>(
     c: &mut C,
     name: &str,
     repo: Option<&str>,
     limit: i64,
+    prefer: &[String],
 ) -> Result<Vec<Row>, postgres::Error> {
     c.query(
-        "select distinct on (repo, path, start_line) repo, path, start_line, end_line, symbol, kind, hash, text
-         from ix_chunks
-         where ($2::text is null or repo=$2) and lower(symbol)=lower($1) and kind <> 'window'
-         order by repo, path, start_line limit $3",
-        &[&name, &repo, &limit],
+        &format!(
+            "select distinct on (c.repo, c.path, x.sl) c.repo, c.path, x.sl, x.el, c.symbol, c.kind,
+                    c.hash, c.text
+             from ix_chunks c
+             left join lateral ({}) p on true
+             cross join lateral (select coalesce(p.sl, c.start_line) sl,
+                                        coalesce(p.el, c.end_line) el) x
+             where ($2::text is null or c.repo=$2) and lower(c.symbol)=lower($1)
+               and c.kind <> 'window'
+             order by c.repo, c.path, x.sl limit $3",
+            CHUNK_SPAN_SQL.replace("$PREFER", "$4")
+        ),
+        &[&name, &repo, &limit, &prefer],
     )
 }
 
@@ -449,7 +470,7 @@ impl PgStore {
         group_by_file: bool,
     ) -> Result<Value, String> {
         let e = |x: postgres::Error| x.to_string();
-        let mut db = self.db.lock();
+        let mut db = self.reader();
         let defs = def_rows(&mut *db, name, repo, 50, false).map_err(e)?;
         if kind == "def" {
             let mut v: Vec<Value> = defs.iter().take(limit as usize).map(def_json).collect();
@@ -457,7 +478,7 @@ impl PgStore {
                 // No SCIP graph for this name (Swift, or a Rust repo whose rust-analyzer run is
                 // stale): fall back to the chunker's tree-sitter definitions.
                 v = self.chunk_defs(&mut db, name, repo, limit).map_err(e)?;
-                let src = if v.is_empty() { "scip" } else { "tree-sitter" };
+                let src = if v.is_empty() { "none" } else { "tree-sitter" };
                 return Ok(json!({"kind": "def", "definitions": v, "source": src}));
             }
             return Ok(json!({"kind": "def", "definitions": v, "source": "scip"}));
@@ -542,10 +563,12 @@ impl PgStore {
         repo: Option<&str>,
         limit: i64,
     ) -> Result<Vec<Value>, postgres::Error> {
-        Ok(chunk_def_rows(db, name, repo, limit)?
-            .iter()
-            .map(chunk_def_json)
-            .collect())
+        Ok(
+            chunk_def_rows(db, name, repo, limit, &self.preferred_branches())?
+                .iter()
+                .map(chunk_def_json)
+                .collect(),
+        )
     }
 
     /// Symbol-name search for all-sources search. Word-aware: the query is split into
@@ -576,7 +599,7 @@ impl PgStore {
                 .collect::<Vec<_>>()
                 .join(" and ")
         };
-        let mut db = self.db.lock();
+        let mut db = self.reader();
         let scip = db
             .query(
                 &format!(
@@ -639,7 +662,7 @@ impl PgStore {
         repo_ok: &dyn Fn(&str) -> bool,
     ) -> Result<Value, String> {
         let e = |x: postgres::Error| x.to_string();
-        let mut db = self.db.lock();
+        let mut db = self.reader();
         let mut t = db.transaction().map_err(e)?;
         t.batch_execute("set local statement_timeout = '5s'")
             .map_err(e)?;
@@ -664,13 +687,14 @@ impl PgStore {
             ));
         }
         if rows.is_empty() {
-            let cs = chunk_def_rows(&mut t, name, repo, 50).map_err(e)?;
+            let cs =
+                chunk_def_rows(&mut t, name, repo, 50, &self.preferred_branches()).map_err(e)?;
             let cs: Vec<&Row> = cs
                 .iter()
                 .filter(|r| repo_ok(&r.get::<_, String>(0)))
                 .collect();
             if cs.is_empty() {
-                notes.push(format!("no definition named {name:?}; try code_search with mode=lexical, or symbol_lookup for partial names via search_all"));
+                notes.push(format!("no definition named {name:?}; for partial names use symbol_lookup with source=chunks prefix=true, for usages code_search with mode=lexical"));
                 return Ok(
                     json!({"query": name, "source": "none", "definitions": [], "total_definitions": 0, "note": notes.join("; ")}),
                 );
@@ -746,7 +770,7 @@ impl PgStore {
         for (i, h) in hits.iter().enumerate() {
             by_repo.entry(&h.repo).or_default().push(i);
         }
-        let mut db = self.db.lock();
+        let mut db = self.reader();
         for (repo, idx) in by_repo {
             let paths: Vec<&str> = idx.iter().map(|&i| hits[i].path.as_str()).collect();
             let starts: Vec<i32> = idx.iter().map(|&i| hits[i].start_line).collect();
@@ -783,7 +807,7 @@ impl PgStore {
     }
 
     pub fn symbol_stats(&self) -> Value {
-        let mut db = self.db.lock();
+        let mut db = self.reader();
         let rows = db.query("select repo,indexed_at::text,commit_sha,defs,refs,calls from ix_sym_meta order by repo", &[]).unwrap_or_default();
         json!(rows.iter().map(|r| json!({"repo": r.get::<_,String>(0), "indexed_at": r.get::<_,String>(1),
             "commit": r.get::<_,Option<String>>(2), "defs": r.get::<_,i32>(3), "refs": r.get::<_,i32>(4), "calls": r.get::<_,i32>(5)})).collect::<Vec<_>>())

@@ -67,12 +67,30 @@ pub fn token() -> Result<String, String> {
     })
 }
 
+/// A setting from `env`, else from the server's `index.env` (`MUNINN_ENV_FILE`, default
+/// `~/.config/muninn/index.env`), so admin commands on the index host need no client.env copy.
+pub fn server_env(k: &str) -> Option<String> {
+    env(k).or_else(|| {
+        let p = std::env::var("MUNINN_ENV_FILE")
+            .unwrap_or_else(|_| format!("{}/.config/muninn/index.env", home()));
+        std::fs::read_to_string(p)
+            .ok()?
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .filter_map(|l| l.split_once('='))
+            .filter(|(a, b)| a.trim() == k && !b.trim().is_empty())
+            .map(|(_, b)| b.trim().trim_matches('"').to_string())
+            .next_back()
+    })
+}
+
 pub fn indexd_token() -> Option<String> {
     env("MUNINN_INDEXD_TOKEN")
         .or_else(|| read_file(&format!("{}/.config/muninn/indexd-token", home())))
+        .or_else(|| server_env("MUNINN_INDEXD_TOKEN"))
 }
 
-fn agent(timeout_s: u64) -> ureq::Agent {
+pub(crate) fn agent(timeout_s: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(timeout_s)))
         .http_status_as_error(false)
@@ -80,7 +98,7 @@ fn agent(timeout_s: u64) -> ureq::Agent {
         .into()
 }
 
-fn read(mut r: ureq::http::Response<ureq::Body>, what: &str) -> Result<Value, String> {
+pub(crate) fn read(mut r: ureq::http::Response<ureq::Body>, what: &str) -> Result<Value, String> {
     let status = r.status().as_u16();
     let body = r
         .body_mut()
@@ -112,6 +130,219 @@ pub fn index_get(path: &str) -> Result<Value, String> {
         req = req.header("Authorization", &format!("Bearer {t}"));
     }
     read(req.call().map_err(|e| format!("{path}: {e}"))?, path)
+}
+
+/// POST (with a JSON body) or DELETE to indexd with its bearer token.
+pub fn index_send(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    let url = format!("{}{path}", crate::base_url());
+    let auth = indexd_token().map(|t| format!("Bearer {t}"));
+    let a = agent(60);
+    let r = match method {
+        "POST" => {
+            let mut q = a.post(&url);
+            if let Some(h) = &auth {
+                q = q.header("Authorization", h);
+            }
+            q.send_json(body.cloned().unwrap_or_else(|| json!({})))
+        }
+        "DELETE" => {
+            let mut q = a.delete(&url);
+            if let Some(h) = &auth {
+                q = q.header("Authorization", h);
+            }
+            q.call()
+        }
+        m => return Err(format!("unsupported method {m}")),
+    }
+    .map_err(|e| format!("{method} {path}: {e}"))?;
+    read(r, &format!("{method} {path}"))
+}
+
+/// GET returning (status, body text) with the bearer token; statuses are not errors.
+pub fn index_get_text(path: &str) -> Result<(u16, String), String> {
+    let mut req = agent(15).get(&format!("{}{path}", crate::base_url()));
+    if let Some(t) = indexd_token() {
+        req = req.header("Authorization", &format!("Bearer {t}"));
+    }
+    let mut r = req.call().map_err(|e| format!("{path}: {e}"))?;
+    let st = r.status().as_u16();
+    let body = r
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("{path}: {e}"))?;
+    Ok((st, body))
+}
+
+fn git_line(dir: &str, args: &[&str]) -> Option<String> {
+    let o = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    (o.status.success() && !s.is_empty()).then_some(s)
+}
+
+/// The repo name for a checkout: the mirror its `index` remote (or the older `akurai-index`
+/// remote) points at, `<dir>/<name>.git`; else the directory of the main checkout (the common git
+/// dir's parent), so a linked worktree under .worktrees/ maps to its repo, not to the worktree.
+pub fn repo_name_from(remote: Option<&str>, common_dir: &str, top: &str) -> String {
+    let base = |p: &str| {
+        let p = p.trim_end_matches('/');
+        let b = p.rsplit(['/', ':']).next().unwrap_or(p);
+        b.strip_suffix(".git").unwrap_or(b).to_string()
+    };
+    if let Some(r) = remote.filter(|r| !r.is_empty()) {
+        return base(r);
+    }
+    match common_dir.trim_end_matches('/').strip_suffix("/.git") {
+        Some(parent) => base(parent),
+        None if common_dir.is_empty() => base(top),
+        None => base(common_dir),
+    }
+}
+
+/// (repo name, checkout top level, enrolled) for a directory inside a git checkout; enrolled
+/// means the name came from an `index` remote. None outside git.
+pub fn repo_context(dir: &str) -> Option<(String, String, bool)> {
+    let top = git_line(dir, &["rev-parse", "--show-toplevel"])?;
+    let remote = git_line(&top, &["remote", "get-url", "index"])
+        .or_else(|| git_line(&top, &["remote", "get-url", "akurai-index"]));
+    let common = git_line(
+        &top,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .unwrap_or_default();
+    let name = repo_name_from(remote.as_deref(), &common, &top);
+    Some((name, top, remote.is_some()))
+}
+
+/// A directory that names no project: empty, the home directory, or an agent's config
+/// directory (`~/.claude*`, `~/.codex`, `~/.pi`, `$CLAUDE_CONFIG_DIR`) or anything below one.
+/// A home directory can itself be a git repo (dotfiles), which must not become the default repo.
+pub fn not_a_project_dir(dir: &str, home: Option<&str>, config: Option<&str>) -> bool {
+    let d = dir.trim_end_matches('/');
+    if d.is_empty() {
+        return true;
+    }
+    let under = |base: &str| {
+        let b = base.trim_end_matches('/');
+        !b.is_empty() && (d == b || d.starts_with(&format!("{b}/")))
+    };
+    if let Some(h) = home
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| !h.is_empty())
+    {
+        if d == h {
+            return true;
+        }
+        if let Some(rest) = d.strip_prefix(&format!("{h}/")) {
+            let first = rest.split('/').next().unwrap_or("");
+            if first.starts_with(".claude") || matches!(first, ".codex" | ".pi") {
+                return true;
+            }
+        }
+    }
+    config.is_some_and(under)
+}
+
+/// The parent of process `pid` (Linux: /proc; elsewhere: ps).
+fn parent_pid(pid: u32) -> Option<u32> {
+    if let Ok(s) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // "pid (comm) state ppid ...": comm may hold spaces and parentheses.
+        return s[s.rfind(')')? + 1..]
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok();
+    }
+    let o = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8(o.stdout).ok()?.trim().parse().ok()
+}
+
+/// The working directory of process `pid` (Linux: /proc; elsewhere: lsof).
+fn process_cwd(pid: u32) -> Option<String> {
+    if let Ok(p) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
+        return Some(p.display().to_string());
+    }
+    let o = std::process::Command::new("lsof")
+        .args(["-a", "-d", "cwd", "-p", &pid.to_string(), "-Fn"])
+        .output()
+        .ok()?;
+    String::from_utf8(o.stdout)
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix('n').map(String::from))
+}
+
+/// Working directories of this process's ancestors, nearest first, at most `n`.
+fn ancestor_cwds(n: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pid = std::process::id();
+    for _ in 0..n {
+        let Some(pp) = parent_pid(pid).filter(|p| *p > 1) else {
+            break;
+        };
+        out.extend(process_cwd(pp));
+        pid = pp;
+    }
+    out
+}
+
+/// The directory an agent runs in: `CLAUDE_PROJECT_DIR` when set, else the process cwd. When
+/// that is the home directory or an agent config directory, the nearest ancestor process cwd
+/// that is not: Claude Code runs a user-scope MCP `headersHelper` in its config directory
+/// (`~/.claude`, or `$CLAUDE_CONFIG_DIR`) and passes no project directory, while the claude
+/// process that starts it runs in the session's directory. Empty when nothing qualifies.
+fn caller_dir() -> String {
+    let home = std::env::var("HOME").ok();
+    let config = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let bad = |d: &str| not_a_project_dir(d, home.as_deref(), config.as_deref());
+    let own = std::env::var("CLAUDE_PROJECT_DIR")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.display().to_string())
+        });
+    if let Some(d) = own.filter(|d| !bad(d)) {
+        return d;
+    }
+    ancestor_cwds(6)
+        .into_iter()
+        .find(|d| !bad(d))
+        .unwrap_or_default()
+}
+
+/// Headers for the MCP server: the bearer plus the caller's repo context (X-Muninn-Repo and the
+/// percent-encoded X-Muninn-Cwd) so the index tools default to this checkout. Neither is sent
+/// for a home or config directory, and no repo for a checkout whose top level is one.
+pub fn mcp_headers(token: &str, dir: &str) -> Value {
+    mcp_headers_with(
+        token,
+        dir,
+        std::env::var("HOME").ok().as_deref(),
+        std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+    )
+}
+
+fn mcp_headers_with(token: &str, dir: &str, home: Option<&str>, config: Option<&str>) -> Value {
+    let mut h = json!({"Authorization": format!("Bearer {token}")});
+    if !not_a_project_dir(dir, home, config) {
+        h["X-Muninn-Cwd"] = json!(urlencoding::encode(dir));
+        if let Some((name, top, _)) = repo_context(dir)
+            && !not_a_project_dir(&top, home, config)
+        {
+            h["X-Muninn-Repo"] = json!(name);
+        }
+    }
+    h
 }
 
 /// Flags of the form --name value; positional words are joined into one string.
@@ -327,7 +558,7 @@ pub fn run(cmd: &str, a: &[String], json_out: bool) -> Result<Value, String> {
             if a.iter().any(|x| x == "--plain") {
                 println!("Bearer {t}");
             } else {
-                println!("{}", json!({"Authorization": format!("Bearer {t}")}));
+                println!("{}", mcp_headers(&t, &caller_dir()));
             }
             Value::Null
         }
@@ -533,6 +764,34 @@ fn prompt_hits(hits: &[Value], min: f64, rel: f64) -> Vec<&Value> {
     hits.iter().filter(|h| score(h) >= floor).collect()
 }
 
+/// Once per session, in a checkout enrolled with `muninn enroll` (it has an `index` remote): a
+/// line telling the agent which repo the Muninn tools default to.
+fn repo_hint(session: &str, cwd: Option<&str>) -> Option<String> {
+    if session.is_empty() {
+        return None;
+    }
+    let dir = cwd.map(String::from).unwrap_or_else(caller_dir);
+    let (name, _, enrolled) = repo_context(&dir)?;
+    if !enrolled {
+        return None;
+    }
+    let m = format!("{}.repo", marker(session));
+    if std::path::Path::new(&m).exists() {
+        return None;
+    }
+    if let Some(d) = std::path::Path::new(&m).parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(&m, &name);
+    // Whether the MCP tools default to it depends on the client sending this checkout in its
+    // headers (muninn mcp-header), which this hook cannot see: say how to stay in it instead.
+    Some(format!(
+        "muninn: this checkout is indexed as repo `{name}`. Pass repo=\"{name}\" to the muninn MCP tools \
+         (code_search, grep, outline, symbol_lookup, explain_symbol, read_file) to stay in it; a result \
+         noting \"repo defaulted to {name}\" already did. repo=\"*\" searches every repo.\n"
+    ))
+}
+
 /// `muninn hook prompt|pre|post` with the hook event on stdin. Fails open: errors go to stderr
 /// and the tool call or prompt goes through.
 fn hook(kind: &str) {
@@ -564,9 +823,11 @@ fn hook(kind: &str) {
                 emit(
                     "PreToolUse",
                     json!({"permissionDecision": "deny", "permissionDecisionReason": format!(
-                    "This repo is indexed by Muninn. Query the index first: mcp__{mcp}__symbol_lookup for identifiers, \
-                     mcp__{mcp}__code_search for concepts or exact strings (mode lexical), and mcp__{mcp}__recall for \
-                     past decisions. After any {mcp} tool call in this session, grep and Glob are allowed again.")}),
+                    "This repo is indexed by Muninn. Query the index first: mcp__{mcp}__grep for regex/exact matches \
+                     (every hit, path:line), mcp__{mcp}__symbol_lookup or explain_symbol for identifiers, \
+                     mcp__{mcp}__code_search for concepts, mcp__{mcp}__outline for a file's symbols, and \
+                     mcp__{mcp}__recall for past decisions. They default to this checkout's repo. After any {mcp} \
+                     tool call in this session, grep and Glob are allowed again.")}),
                 );
             }
         }
@@ -589,6 +850,7 @@ fn hook(kind: &str) {
                 return;
             }
             let q: String = text.chars().take(500).collect();
+            let repo_line = repo_hint(session, ev["cwd"].as_str());
             let min = env("MUNINN_HOOK_MIN_SCORE")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0.3);
@@ -615,16 +877,24 @@ fn hook(kind: &str) {
                             )
                         })
                         .collect();
+                    let mut ctx = repo_line.unwrap_or_default();
                     if !lines.is_empty() {
-                        emit(
-                            "UserPromptSubmit",
-                            json!({"additionalContext": format!(
+                        ctx += &format!(
                             "muninn recall for this prompt (shared memory; verify against code before acting, and \
-                             `remember` new durable facts at the end):\n{}", lines.join("\n"))}),
+                             `remember` new durable facts at the end):\n{}",
+                            lines.join("\n")
                         );
                     }
+                    if !ctx.is_empty() {
+                        emit("UserPromptSubmit", json!({"additionalContext": ctx}));
+                    }
                 }
-                Err(e) => eprintln!("muninn hook: {e}"),
+                Err(e) => {
+                    eprintln!("muninn hook: {e}");
+                    if let Some(l) = repo_line {
+                        emit("UserPromptSubmit", json!({"additionalContext": l}));
+                    }
+                }
             }
         }
         _ => eprintln!("usage: muninn hook prompt|pre|post  (hook event JSON on stdin)"),
@@ -704,6 +974,81 @@ mod tests {
         assert!(!is_search("cargo test 2>&1 | grep 'test result'"));
         assert!(is_search("git ls-files | xargs rg -n foo"));
         assert!(is_search("cd src && LC_ALL=C grep -rn foo ."));
+    }
+
+    #[test]
+    fn repo_names_come_from_the_index_remote_or_the_main_checkout() {
+        assert_eq!(
+            repo_name_from(
+                Some("/srv/muninn/repos/api.git"),
+                "/home/u/src/api-wt/.git",
+                "/x"
+            ),
+            "api"
+        );
+        assert_eq!(
+            repo_name_from(Some("titan:/repos/web.git/"), "", "/x"),
+            "web"
+        );
+        assert_eq!(
+            repo_name_from(
+                None,
+                "/home/u/Projects/akurai-index/.git",
+                "/home/u/Projects/akurai-index/.worktrees/review"
+            ),
+            "akurai-index"
+        );
+        assert_eq!(
+            repo_name_from(None, "/srv/bare/api.git", "/srv/bare/api.git"),
+            "api"
+        );
+        assert_eq!(repo_name_from(None, "", "/home/u/src/tool"), "tool");
+    }
+
+    #[test]
+    fn mcp_headers_carry_the_callers_checkout() {
+        let h = mcp_headers("tok", "/nonexistent/dir with space");
+        assert_eq!(h["Authorization"], "Bearer tok");
+        assert_eq!(h["X-Muninn-Cwd"], "%2Fnonexistent%2Fdir%20with%20space");
+        assert!(h.get("X-Muninn-Repo").is_none());
+        let bare = mcp_headers("tok", "");
+        assert!(bare.get("X-Muninn-Cwd").is_none());
+        // Home and config directories name no project (a user-scope headersHelper runs in
+        // ~/.claude; a home directory may be a dotfiles repo).
+        let home = Some("/home/u");
+        for d in [
+            "/home/u",
+            "/home/u/",
+            "/home/u/.claude",
+            "/home/u/.claude-work/x",
+            "/home/u/.codex",
+            "/cfg/claude",
+        ] {
+            let h = mcp_headers_with("tok", d, home, Some("/cfg/claude"));
+            assert!(
+                h.get("X-Muninn-Cwd").is_none() && h.get("X-Muninn-Repo").is_none(),
+                "{d}: {h}"
+            );
+        }
+        let p = mcp_headers_with("tok", "/home/u/src/api", home, None);
+        assert_eq!(p["X-Muninn-Cwd"], "%2Fhome%2Fu%2Fsrc%2Fapi");
+    }
+
+    #[test]
+    fn project_dirs_exclude_home_and_agent_config() {
+        let h = Some("/home/u");
+        assert!(not_a_project_dir("", h, None));
+        assert!(not_a_project_dir("/home/u/.pi/agent", h, None));
+        assert!(!not_a_project_dir("/home/u/.claudex", None, None));
+        assert!(!not_a_project_dir(
+            "/home/u/Projects/x",
+            h,
+            Some("/home/u/.claude")
+        ));
+        assert!(!not_a_project_dir("/home/user2", h, None));
+        // This test runs under cargo, whose ancestors include a real cwd.
+        assert!(ancestor_cwds(3).iter().all(|d| d.starts_with('/')));
+        assert!(parent_pid(std::process::id()).is_some_and(|p| p > 0));
     }
 
     #[test]
